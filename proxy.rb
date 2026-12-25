@@ -86,6 +86,12 @@ class LLMProxy < Sinatra::Base
 
   set :logger, BOOT_LOGGER
 
+  # Sinatra 4.1+ enables host authorization by default in development,
+  # permitting only localhost/.test/IPs. The proxy is meant to be reachable
+  # under any hostname (reverse proxies, Tailscale, custom DNS), so accept
+  # every Host header — request auth is enforced by auth.token instead.
+  set :host_authorization, {permitted_hosts: []}
+
   ConfigStore.load!(RAW_CONFIG, logger: BOOT_LOGGER)
   ConfigStore.register_app!(self)
 
