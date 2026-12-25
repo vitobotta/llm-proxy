@@ -83,12 +83,12 @@ module TpsReporter
     headline = m[:aggregate] || m[:median]
     return unless headline
 
-    parts = ["tps=#{headline}#{m[:aggregate] ? '' : '*'}"]
+    parts = ["tps=#{headline}#{"*" unless m[:aggregate]}"]
     parts << "p50=#{m[:median]}" if m[:median]
     parts << "p90=#{m[:p90]}" if m[:p90]
     parts << "n=#{m[:n]}"
     parts << "tokens=#{m[:total_tokens]}" if m[:total_tokens]&.positive?
-    @logger&.info("[tps] #{model_name}/#{provider_name} #{parts.join(' ')}")
+    @logger&.info("[tps] #{model_name}/#{provider_name} #{parts.join(" ")}")
   end
   private_class_method :log_line
 end

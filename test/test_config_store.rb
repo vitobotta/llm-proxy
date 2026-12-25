@@ -296,4 +296,29 @@ class TestConfigStore < Minitest::Test
     assert_equal 15, ConfigStore.ttft_timeout_for("no-such-model")
     assert_equal 15, ConfigStore.ttft_timeout_for(nil)
   end
+
+  def test_reload_rebuilds_selector_when_provider_headers_change
+    old_sel = ConfigStore.selectors["test-model"]
+    cfg = MOCK_CONFIG.merge(
+      "providers" => MOCK_CONFIG["providers"].merge(
+        "prov_a" => {"base_url" => "https://a.example.com/v1", "api_key" => "key_a", "headers" => {"X-Test" => "1"}}
+      )
+    )
+
+    ConfigStore.load!(cfg, logger: NullLogger.new)
+
+    new_sel = ConfigStore.selectors["test-model"]
+    refute_same old_sel, new_sel, "selector must be rebuilt when provider headers change"
+    prov = new_sel.providers.find { |p| p["provider"] == "prov_a" }
+    assert_equal({"X-Test" => "1"}, prov["headers"])
+  end
+
+  def test_reload_keeps_selector_when_provider_list_is_unchanged
+    old_sel = ConfigStore.selectors["test-model"]
+    cfg = MOCK_CONFIG.merge("retries" => {"max_attempts" => 5, "backoff_base" => 1})
+
+    ConfigStore.load!(cfg, logger: NullLogger.new)
+
+    assert_same old_sel, ConfigStore.selectors["test-model"]
+  end
 end

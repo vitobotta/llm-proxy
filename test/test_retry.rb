@@ -122,4 +122,36 @@ class TestRetryLogic < Minitest::Test
     refute result[:success]
     assert_match(/something broke/, result[:detail])
   end
+
+  def test_maybe_retry_honors_retry_after_within_deadline
+    app = MockApp.new(max_attempts: 3)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 100
+    assert app.maybe_retry(1, retry_after: 5, deadline: deadline)
+    assert_equal [5.0], app.slept
+  end
+
+  def test_maybe_retry_skips_retry_when_retry_after_exceeds_deadline
+    app = MockApp.new(max_attempts: 3)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+    refute app.maybe_retry(1, retry_after: 3600, deadline: deadline)
+    assert_empty app.slept, "must not sleep past the request deadline"
+  end
+
+  def test_maybe_retry_skips_backoff_when_deadline_already_passed
+    app = MockApp.new(max_attempts: 3)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) - 1
+    refute app.maybe_retry(1, deadline: deadline)
+    assert_empty app.slept
+  end
+
+  def test_try_with_retries_stops_when_retry_after_would_exceed_deadline
+    app = MockApp.new(max_attempts: 3)
+    error = HTTPSupport::RetryableError.new("rate limited", retry_after: 3600)
+    result = app.try_with_retries(log_prefix: "[test]", body_model: "m", deadline_remaining: 5) do
+      raise error
+    end
+
+    refute result[:success]
+    assert_empty app.slept, "request deadline must bound Retry-After sleeps"
+  end
 end

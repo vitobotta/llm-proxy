@@ -1,6 +1,16 @@
 # frozen_string_literal: true
 
 require_relative "key_rotator"
+# Puma::ConnectionError is referenced in client-write rescue clauses; require
+# its definition explicitly so running under a different Rack server (tests,
+# rackup) cannot raise NameError while handling a disconnect.
+begin
+  require "puma/const"
+  require "puma/null_io"
+  require "puma/client"
+rescue LoadError
+  nil
+end
 
 module RequestHandler
   # Failure reasons after which the provider/round walk must stop instead of
@@ -52,10 +62,17 @@ module RequestHandler
 
       # Exponential backoff between rounds (delay between groups of retries).
       # Round 0 starts immediately; subsequent rounds sleep backoff_base * 2^(round-1)
-      # with the same jitter factor used by per-attempt backoff.
+      # with jitter. The sleep is skipped if it would run past the request
+      # deadline — waiting there would only delay the failure response.
       if round > 0
-        delay_base = settings.backoff_base * (2 ** (round - 1))
-        sleep(delay_base * (0.5 + rand * 0.5))
+        delay_base = settings.backoff_base * (2**(round - 1))
+        delay = delay_base * (0.5 + rand * 0.5)
+        if remaining_deadline(deadline) <= delay
+          deadline_hit = true
+          settings.logger.warn("[#{@request_id}/#{model_name}] Request deadline would be exceeded during inter-round backoff, aborting")
+          break
+        end
+        sleep(delay)
         settings.logger.info("[#{@request_id}/#{model_name}] Round #{round + 1}/#{max_rounds} after backoff")
       else
         settings.logger.info("[#{@request_id}/#{model_name}] Round 1/#{max_rounds}")
@@ -135,6 +152,10 @@ module RequestHandler
     failure_summary
   end
 
+  def remaining_deadline(deadline)
+    deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+
   def build_failure_summary(attempts, deadline_hit)
     if attempts.empty?
       return {success: false, error: deadline_hit ? "Request deadline exceeded before any provider attempted" : "No providers available", status: 503}
@@ -142,7 +163,14 @@ module RequestHandler
 
     summary_lines = attempts.map { |a| "#{a[:provider]}: #{a[:reason]}#{" (status=#{a[:status]})" if a[:status]}" }
     last_status = attempts.last[:status]
-    fallback_status = (last_status && last_status >= 400 && last_status < 600) ? last_status : 502
+    # A provider-side 401/403 is a proxy↔provider credential problem, not the
+    # caller's token being wrong. Relaying it as 401/403 would make clients
+    # think their own Authorization header was rejected, so surface 502.
+    fallback_status = if last_status && last_status >= 400 && last_status < 600
+      (last_status == 401 || last_status == 403) ? 502 : last_status
+    else
+      502
+    end
     msg = deadline_hit ? "All providers failed (request deadline exceeded)" : "All providers failed"
     {
       success: false,
@@ -161,8 +189,10 @@ module RequestHandler
     if tps.nil? && (result[:completion_tokens] || 0) >= Streaming::MIN_ARRIVAL_TPS_TOKENS
       tps = result[:content_tps]
     end
-    selector.update_metrics(provider, result[:ttft], tps,
-      tokens: result[:completion_tokens]) if result[:ttft]
+    if result[:ttft]
+      selector.update_metrics(provider, result[:ttft], tps,
+        tokens: result[:completion_tokens])
+    end
   end
 
   # Categorize a failure result into a stable Prometheus label.
@@ -196,7 +226,7 @@ module RequestHandler
   def try_stream(provider_config, path, body, body_model, incoming_headers, out:, log_prefix:, deadline_remaining: nil, responses_api: false, model_name: nil)
     rotator = KeyRotator.for(provider_config)
 
-    try_with_retries(log_prefix: log_prefix, body_model: body_model, rotator: rotator) do |attempt_key|
+    try_with_retries(log_prefix: log_prefix, body_model: body_model, rotator: rotator, deadline_remaining: deadline_remaining) do |attempt_key|
       uri, request = HTTPSupport.build_upstream_request(provider_config, path, body, body_model, incoming_headers, stream: true, responses_api: responses_api, api_key: attempt_key)
       attempt_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       timeouts = ConfigStore.timeouts
@@ -344,11 +374,11 @@ module RequestHandler
               # omit usage don't get a spurious failure appended to every
               # otherwise healthy stream.
               if streamed_any && (responses_evidence || always_responses_delta || is_responses) &&
-                 !(always_responses_delta && responses_terminal)
-                if is_responses
-                  synthetic = "data: " + {"type" => "response.failed", "response" => {}, "error" => {"code" => "upstream_stopped", "message" => "The upstream provider ended the stream before responding. No retries are possible on a partially-streamed response."}}.to_json + "\n\n"
+                  !(always_responses_delta && responses_terminal)
+                synthetic = if is_responses
+                  "data: " + {"type" => "response.failed", "response" => {}, "error" => {"code" => "upstream_stopped", "message" => "The upstream provider ended the stream before responding. No retries are possible on a partially-streamed response."}}.to_json + "\n\n"
                 else
-                  synthetic = "data: " + {"type" => "response.not_found", "code" => "upstream_stopped", "message" => "The upstream provider ended the stream before responding. No retries are possible on a partially-streamed response."}.to_json + "\n\n"
+                  "data: " + {"type" => "response.not_found", "code" => "upstream_stopped", "message" => "The upstream provider ended the stream before responding. No retries are possible on a partially-streamed response."}.to_json + "\n\n"
                 end
                 forward_chunk_to_client(out, synthetic)
               end
@@ -386,7 +416,8 @@ module RequestHandler
         # retry — the client is gone. This is NOT an upstream failure.
         pooled = false
         raise
-      rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout, IOError, EOFError, Errno::ECONNRESET, Errno::ECONNREFUSED, SocketError
+      # IOError covers EOFError (a subclass) as well.
+      rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout, IOError, Errno::ECONNRESET, Errno::ECONNREFUSED, SocketError
         pooled = false
         # Upstream error (connection drop, read timeout, etc.).
         # If we've already streamed data to the client, we can't retry —
@@ -406,11 +437,11 @@ module RequestHandler
     end
   end
 
-  def try_single_request(provider_config, path, body, body_model, incoming_headers, log_prefix:, deadline_remaining: nil, responses_api: false)
+  def try_single_request(provider_config, path, body, body_model, incoming_headers, log_prefix:, deadline_remaining: nil, responses_api: false, stream: false)
     rotator = KeyRotator.for(provider_config)
 
-    try_with_retries(log_prefix: log_prefix, body_model: body_model, rotator: rotator) do |attempt_key|
-      uri, request = HTTPSupport.build_upstream_request(provider_config, path, body, body_model, incoming_headers, stream: false, responses_api: responses_api, api_key: attempt_key)
+    try_with_retries(log_prefix: log_prefix, body_model: body_model, rotator: rotator, deadline_remaining: deadline_remaining) do |attempt_key|
+      uri, request = HTTPSupport.build_upstream_request(provider_config, path, body, body_model, incoming_headers, stream: stream, responses_api: responses_api, api_key: attempt_key)
       timeouts = ConfigStore.timeouts
       if deadline_remaining
         timeouts = timeouts.merge(read: [timeouts[:read], deadline_remaining].min)
@@ -439,7 +470,7 @@ module RequestHandler
           end
         end
         result
-      rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout, IOError, EOFError, Errno::ECONNRESET, Errno::ECONNREFUSED, SocketError, HTTPSupport::ClientDisconnected
+      rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout, IOError, Errno::ECONNRESET, Errno::ECONNREFUSED, SocketError, HTTPSupport::ClientDisconnected
         pooled = false
         raise
       ensure
@@ -466,10 +497,10 @@ module RequestHandler
 
   def handle_streaming_error(result, out, is_responses: false)
     return if result[:success]
-    if is_responses
-      out << streaming_responses_error(result[:error], detail: result[:detail])
+    out << if is_responses
+      streaming_responses_error(result[:error], detail: result[:detail])
     else
-      out << streaming_error(result[:error], detail: result[:detail])
+      streaming_error(result[:error], detail: result[:detail])
     end
     out << "data: [DONE]\n\n"
   rescue Errno::EPIPE, IOError, Puma::ConnectionError

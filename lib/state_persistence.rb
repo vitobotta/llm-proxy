@@ -52,6 +52,15 @@ module StatePersistence
     models = state["models"] || {}
     restored = 0
 
+    # Align selectors with the current config first (refreshes @model_config
+    # for auto_switch and applies the config's primary), then overlay the
+    # persisted state. Restored state must win: a saved active_provider
+    # selection is more recent than the config's `primary` flag, and
+    # realigning afterwards would silently discard it on every boot.
+    models_config.each do |model_name, model_config|
+      selectors[model_name]&.realign_active_index!(model_config)
+    end
+
     models.each do |model_name, model_state|
       selector = selectors[model_name]
       unless selector
@@ -64,11 +73,6 @@ module StatePersistence
       rescue => e
         logger&.warn("[StatePersistence] Failed to restore state for #{model_name}: #{e.class}: #{e.message}")
       end
-    end
-
-    models_config.each do |model_name, model_config|
-      selector = selectors[model_name]
-      selector&.realign_active_index!(model_config)
     end
 
     logger&.info("[StatePersistence] Restored state for #{restored} model(s) from #{state_file}")

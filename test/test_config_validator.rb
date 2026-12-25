@@ -323,4 +323,88 @@ class TestConfigValidator < Minitest::Test
     errors, _ = validate(cfg)
     assert(errors.any? { |e| e.include?("p_a") && e.include?("api_keys") }, errors.inspect)
   end
+
+  # -- structural validation -----------------------------------------
+
+  def test_rejects_non_mapping_root_config
+    errors, _ = validate(["not", "a", "hash"])
+    assert(errors.any? { |e| e.include?("Config root must be a mapping") }, errors.inspect)
+  end
+
+  def test_rejects_non_mapping_providers
+    cfg = base.merge("providers" => ["a"])
+    errors, _ = validate(cfg)
+    assert(errors.any? { |e| e.include?("'providers' must be a mapping") }, errors.inspect)
+  end
+
+  def test_rejects_non_list_models
+    cfg = base.merge("models" => {"m1" => {}})
+    errors, _ = validate(cfg)
+    assert(errors.any? { |e| e.include?("'models' must be a list") }, errors.inspect)
+  end
+
+  def test_rejects_non_mapping_provider_entry
+    cfg = base
+    cfg["providers"]["p_a"] = "not-a-mapping"
+    errors, _ = validate(cfg)
+    assert(errors.any? { |e| e.include?("Provider 'p_a' must be a mapping") }, errors.inspect)
+  end
+
+  def test_rejects_non_mapping_model_entry
+    cfg = base
+    cfg["models"] << "not-a-mapping"
+    errors, _ = validate(cfg)
+    assert(errors.any? { |e| e.include?("Model entry must be a mapping") }, errors.inspect)
+  end
+
+  def test_rejects_non_string_api_key
+    cfg = base
+    cfg["providers"]["p_a"]["api_key"] = 12345
+    errors, _ = validate(cfg)
+    assert(errors.any? { |e| e.include?("api_key must be a string") }, errors.inspect)
+  end
+
+  def test_rejects_duplicate_model_names
+    cfg = base
+    cfg["models"] << {"name" => "m1", "providers" => [{"provider" => "p_b", "model" => "y"}]}
+    errors, _ = validate(cfg)
+    assert(errors.any? { |e| e.include?("Duplicate model name 'm1'") }, errors.inspect)
+  end
+
+  # -- auth token validation -----------------------------------------
+
+  def test_rejects_non_string_auth_token
+    cfg = base.merge("auth" => {"token" => 123})
+    errors, _ = validate(cfg)
+    assert(errors.any? { |e| e.include?("auth.token must be a non-empty string") }, errors.inspect)
+  end
+
+  def test_rejects_blank_auth_metrics_token
+    cfg = base.merge("auth" => {"token" => "x" * 32, "metrics_token" => "   "})
+    errors, _ = validate(cfg)
+    assert(errors.any? { |e| e.include?("auth.metrics_token must be a non-empty string") }, errors.inspect)
+  end
+
+  def test_warns_when_auth_token_missing
+    _, warnings = validate(base)
+    assert(warnings.any? { |w| w.include?("auth.token is not set") }, warnings.inspect)
+  end
+
+  def test_warns_on_weak_or_placeholder_token
+    cfg = base.merge("auth" => {"token" => "change-me-please"})
+    errors, warnings = validate(cfg)
+    assert_empty errors, errors.inspect
+    assert(warnings.any? { |w| w.include?("placeholder") }, warnings.inspect)
+
+    cfg = base.merge("auth" => {"token" => "short"})
+    _, warnings = validate(cfg)
+    assert(warnings.any? { |w| w.include?("shorter than 16") }, warnings.inspect)
+  end
+
+  def test_accepts_strong_auth_token_without_weak_warning
+    cfg = base.merge("auth" => {"token" => "0123456789abcdef0123456789abcdef"})
+    errors, warnings = validate(cfg)
+    assert_empty errors, errors.inspect
+    refute(warnings.any? { |w| w.include?("placeholder") || w.include?("shorter than 16") }, warnings.inspect)
+  end
 end

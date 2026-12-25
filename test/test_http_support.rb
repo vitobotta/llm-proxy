@@ -220,6 +220,53 @@ class TestHTTPSupport < Minitest::Test
     refute body.key?("stream_options")
   end
 
+  def test_build_upstream_request_omits_stream_when_nil
+    provider_config = {
+      "provider" => "openai",
+      "base_url" => "https://api.openai.com/v1",
+      "api_key" => "key",
+      "model" => "text-embedding-3-small",
+      "headers" => nil
+    }
+    _uri, request = HTTPSupport.build_upstream_request(
+      provider_config, "embeddings", {"input" => "hello"}, "text-embedding-3-small", nil, stream: nil
+    )
+    body = JSON.parse(request.body)
+    refute body.key?("stream"), "embeddings bodies must not carry a stream field"
+    refute body.key?("stream_options")
+  end
+
+  def test_fresh_http_verifies_tls_peer_certificates
+    http = HTTPSupport.fresh_http(URI.parse("https://example.com/v1"), timeouts: {open: 1, read: 1, write: 1})
+    assert http.use_ssl?
+    assert_equal OpenSSL::SSL::VERIFY_PEER, http.verify_mode
+  end
+
+  def test_pool_key_includes_scheme
+    refute_equal HTTPSupport.pool_key(URI.parse("http://example.com:8080")),
+      HTTPSupport.pool_key(URI.parse("https://example.com:8080"))
+  end
+
+  def test_handle_upstream_error_truncates_oversized_logged_body
+    logs = []
+    logger = Object.new
+    %i[info warn error debug].each { |m| logger.define_singleton_method(m) { |msg| logs << msg } }
+    app = Class.new do
+      include HTTPSupport
+
+      define_method(:settings) { Struct.new(:logger).new(logger) }
+    end.new
+    response = MockErrorResponse.new(code: 400, body: "x" * 10_000)
+
+    result = app.handle_upstream_error(response, "[test]")
+
+    assert_equal 400, result[:status]
+    warn_line = logs.find { |l| l.include?("Failed:") }
+    refute_nil warn_line
+    assert_operator warn_line.length, :<, HTTPSupport::LOG_ERROR_BODY_LIMIT + 200
+    assert_includes warn_line, "truncated"
+  end
+
   def test_build_upstream_request_merges_provider_headers
     provider_config = {
       "provider" => "openrouter",
@@ -437,7 +484,7 @@ class TestHTTPSupport < Minitest::Test
     uri = URI.parse("https://example.com")
     mock = MockHttp.new
     mock.started = true
-    key = "#{uri.host}:#{uri.port}"
+    key = HTTPSupport.pool_key(uri)
     old_time = Time.now.to_f - HTTPSupport::POOL_MAX_AGE - 10
     HTTPSupport::POOL_LOCK.synchronize do
       HTTPSupport::CONNECTION_POOL[key] = [
@@ -451,7 +498,7 @@ class TestHTTPSupport < Minitest::Test
     uri = URI.parse("https://example.com")
     mock = MockHttp.new
     mock.started = true
-    key = "#{uri.host}:#{uri.port}"
+    key = HTTPSupport.pool_key(uri)
     old_idle = Time.now.to_f - HTTPSupport::POOL_MAX_IDLE - 10
     HTTPSupport::POOL_LOCK.synchronize do
       HTTPSupport::CONNECTION_POOL[key] = [
@@ -468,7 +515,7 @@ class TestHTTPSupport < Minitest::Test
     mock = MockHttp.new
     mock.started = true
     HTTPSupport.checkin_http(uri, mock)
-    key = "#{uri.host}:#{uri.port}"
+    key = HTTPSupport.pool_key(uri)
     entries = HTTPSupport::POOL_LOCK.synchronize { HTTPSupport::CONNECTION_POOL[key] }
     assert_equal 1, entries.size
     assert_same mock, entries.first[:http]
@@ -477,14 +524,14 @@ class TestHTTPSupport < Minitest::Test
   def test_checkin_http_ignores_nil
     uri = URI.parse("https://example.com")
     HTTPSupport.checkin_http(uri, nil)
-    key = "#{uri.host}:#{uri.port}"
+    key = HTTPSupport.pool_key(uri)
     entries = HTTPSupport::POOL_LOCK.synchronize { HTTPSupport::CONNECTION_POOL[key] }
     assert_nil entries
   end
 
   def test_checkin_http_evicts_stale_before_adding
     uri = URI.parse("https://example.com")
-    key = "#{uri.host}:#{uri.port}"
+    key = HTTPSupport.pool_key(uri)
     stale = MockHttp.new
     stale.started = true
     old_time = Time.now.to_f - HTTPSupport::POOL_MAX_AGE - 10
@@ -527,8 +574,10 @@ class TestHTTPSupport < Minitest::Test
   def test_flush_pool_clears_all_entries
     uri_a = URI.parse("https://a.example.com")
     uri_b = URI.parse("https://b.example.com")
-    mock_a = MockHttp.new; mock_a.started = true
-    mock_b = MockHttp.new; mock_b.started = true
+    mock_a = MockHttp.new
+    mock_a.started = true
+    mock_b = MockHttp.new
+    mock_b.started = true
     HTTPSupport.checkin_http(uri_a, mock_a)
     HTTPSupport.checkin_http(uri_b, mock_b)
     HTTPSupport.flush_pool!

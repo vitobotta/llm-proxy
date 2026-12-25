@@ -295,8 +295,16 @@ class TestStatePersistence < Minitest::Test
       models_map = {"test-model" => @model_config}
 
       ConfigStore.singleton_class.class_eval do
-        alias_method :__orig_sp_sel, :selectors rescue nil
-        alias_method :__orig_sp_mod, :models rescue nil
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
         define_method(:selectors) { selectors_map }
         define_method(:models) { models_map }
       end
@@ -338,8 +346,16 @@ class TestStatePersistence < Minitest::Test
       end.new
 
       ConfigStore.singleton_class.class_eval do
-        alias_method :__orig_sp_sel, :selectors rescue nil
-        alias_method :__orig_sp_mod, :models rescue nil
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
         define_method(:selectors) { selectors_map }
         define_method(:models) { models_map }
       end
@@ -367,8 +383,16 @@ class TestStatePersistence < Minitest::Test
     ENV["STATE_DIR"] = @tmpdir
     begin
       ConfigStore.singleton_class.class_eval do
-        alias_method :__orig_sp_sel, :selectors rescue nil
-        alias_method :__orig_sp_mod, :models rescue nil
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
         define_method(:selectors) { {} }
         define_method(:models) { {} }
       end
@@ -408,8 +432,16 @@ class TestStatePersistence < Minitest::Test
       models_map = {"test-model" => @model_config}
 
       ConfigStore.singleton_class.class_eval do
-        alias_method :__orig_sp_sel, :selectors rescue nil
-        alias_method :__orig_sp_mod, :models rescue nil
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
         define_method(:selectors) { selectors_map }
         define_method(:models) { models_map }
       end
@@ -440,7 +472,7 @@ class TestStatePersistence < Minitest::Test
       sel = selector
       write_state_file({"test-model" => sel})
 
-      sel.define_singleton_method(:restore_state!) { |_state| raise RuntimeError, "boom" }
+      sel.define_singleton_method(:restore_state!) { |_state| raise "boom" }
 
       captured = []
       warn_logger = Class.new do
@@ -454,8 +486,16 @@ class TestStatePersistence < Minitest::Test
       models_map = {"test-model" => @model_config}
 
       ConfigStore.singleton_class.class_eval do
-        alias_method :__orig_sp_sel, :selectors rescue nil
-        alias_method :__orig_sp_mod, :models rescue nil
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
         define_method(:selectors) { selectors_map }
         define_method(:models) { models_map }
       end
@@ -485,7 +525,11 @@ class TestStatePersistence < Minitest::Test
     selectors_map = {"test-model" => sel}
 
     ConfigStore.singleton_class.class_eval do
-      alias_method :__orig_sp_sel, :selectors rescue nil
+      begin
+        alias_method :__orig_sp_sel, :selectors
+      rescue
+        nil
+      end
       define_method(:selectors) { selectors_map }
     end
 
@@ -518,7 +562,11 @@ class TestStatePersistence < Minitest::Test
     selectors_map = {"test-model" => sel_a, "model-b" => sel_b}
 
     ConfigStore.singleton_class.class_eval do
-      alias_method :__orig_sp_sel, :selectors rescue nil
+      begin
+        alias_method :__orig_sp_sel, :selectors
+      rescue
+        nil
+      end
       define_method(:selectors) { selectors_map }
     end
 
@@ -538,7 +586,11 @@ class TestStatePersistence < Minitest::Test
 
   def test_build_state_with_empty_selectors
     ConfigStore.singleton_class.class_eval do
-      alias_method :__orig_sp_sel, :selectors rescue nil
+      begin
+        alias_method :__orig_sp_sel, :selectors
+      rescue
+        nil
+      end
       define_method(:selectors) { {} }
     end
 
@@ -552,6 +604,63 @@ class TestStatePersistence < Minitest::Test
         alias_method :selectors, :__orig_sp_sel
         remove_method :__orig_sp_sel
       end
+    end
+  end
+
+  def test_restore_prefers_saved_active_provider_over_config_primary
+    old_env = ENV["STATE_DIR"]
+    ENV["STATE_DIR"] = @tmpdir
+    begin
+      sel = ProviderSelector.new("test-model", @providers, model_config: @model_config)
+      state = {
+        "version" => StatePersistence::STATE_VERSION,
+        "models" => {
+          "test-model" => {
+            "active_provider" => "prov_b",
+            "samples" => {},
+            "circuits" => {},
+            "quota_pauses" => {},
+            "request_count" => 3
+          }
+        }
+      }
+      File.write(File.join(@tmpdir, "provider_state.json"), JSON.generate(state))
+
+      selectors_map = {"test-model" => sel}
+      models_map = {"test-model" => @model_config}
+
+      ConfigStore.singleton_class.class_eval do
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
+        define_method(:selectors) { selectors_map }
+        define_method(:models) { models_map }
+      end
+
+      StatePersistence.restore!(logger: NullLogger.new)
+
+      assert_equal "prov_b", sel.active_provider_name,
+        "restored active_provider must win over the config's primary flag"
+      assert_equal 3, sel.instance_variable_get(:@request_count)
+    ensure
+      ConfigStore.singleton_class.class_eval do
+        if method_defined?(:__orig_sp_sel) || private_method_defined?(:__orig_sp_sel)
+          alias_method :selectors, :__orig_sp_sel
+          remove_method :__orig_sp_sel
+        end
+        if method_defined?(:__orig_sp_mod) || private_method_defined?(:__orig_sp_mod)
+          alias_method :models, :__orig_sp_mod
+          remove_method :__orig_sp_mod
+        end
+      end
+      ENV["STATE_DIR"] = old_env
     end
   end
 

@@ -43,6 +43,7 @@ class ProviderSelector
       raw = defined?(ConfigStore) ? ConfigStore.load_yaml_file(config_path) : YAML.safe_load_file(config_path, permitted_classes: [Symbol, Date, Time])
       model_entry = raw["models"].find { |m| m["name"] == model_name }
       return unless model_entry && model_entry["providers"]
+      return unless provider_index.between?(0, model_entry["providers"].size - 1)
 
       model_entry["providers"].each { |p| p.delete("primary") }
       model_entry["providers"][provider_index]["primary"] = true
@@ -53,11 +54,21 @@ class ProviderSelector
       # the pre-write file hash (the old approach) never matched the
       # post-write file hash, causing a spurious reload on every write.
       ConfigWatcher.expecting_write!(yaml_content) if defined?(ConfigWatcher)
+      # Preserve the original file's permissions: config.yaml holds provider
+      # API keys and is often created 0600. Creating the temp file with the
+      # default umask would widen it to 0644 on the rename. Fall back to 0600
+      # (owner-only) when the existing file can't be stat'd.
+      mode = begin
+        File.stat(config_path).mode & 0o777
+      rescue SystemCallError
+        0o600
+      end
       tmp = "#{config_path}.tmp.#{Process.pid}"
-      File.open(tmp, File::WRONLY | File::CREAT | File::TRUNC) do |f|
+      File.open(tmp, File::WRONLY | File::CREAT | File::TRUNC, mode) do |f|
         f.write(yaml_content)
         f.fsync
       end
+      File.chmod(mode, tmp)
       File.rename(tmp, config_path)
     end
   rescue => e
@@ -78,7 +89,7 @@ class ProviderSelector
     # provider-name key so state files, logs and tests stay stable.
     name_counts = Hash.new(0)
     providers.each { |p| name_counts[p["provider"]] += 1 }
-    @keys = providers.map { |p| name_counts[p["provider"]] > 1 ? "#{p["provider"]}\u0000#{p["model"]}" : p["provider"] }
+    @keys = providers.map { |p| (name_counts[p["provider"]] > 1) ? "#{p["provider"]}\u0000#{p["model"]}" : p["provider"] }
     @key_by_pair = {}
     providers.each_with_index { |p, i| @key_by_pair[[p["provider"], p["model"]]] = @keys[i] }
     @active_index = find_initial_active_index(model_config)
@@ -87,6 +98,7 @@ class ProviderSelector
     @lock = Mutex.new
     @probing = false
     @cached_ordered = nil
+    @cached_auto_switch = nil
     @sample_window = sample_window
     @circuit_failure_threshold = circuit_failure_threshold
     @circuit_cooldown = circuit_cooldown
@@ -117,39 +129,50 @@ class ProviderSelector
 
   def ordered_providers(auto_switch: true)
     @lock.synchronize do
-      # Check if any cached exclusions (circuit-broken or quota-paused) have
-      # expired since the cache was built. If so, invalidate and rebuild so
-      # recovered providers are included.
-      if @cached_ordered
-        now = Time.now.to_f
-        expired = @circuits.any? { |_, c| c.opened_at && now - c.opened_at > @circuit_cooldown } ||
-                  @quota_pauses.any? { |_, qp| qp.paused_until && now >= qp.paused_until }
-        @cached_ordered = nil if expired
+      # The cached order depends on auto_switch (sorted by score vs config
+      # order) and on circuit/quota state, so rebuild when either changes or
+      # when a circuit/quota exclusion has expired since the cache was built.
+      if @cached_ordered && (@cached_auto_switch != auto_switch || cached_exclusions_expired?(Time.now.to_f))
+        @cached_ordered = nil
       end
-      @cached_ordered ||= begin
-        entries = @providers.each_with_index.map { |p, i| [p, @keys[i]] }
-        active = entries[@active_index]
-        if check_circuit_open(active[1]) || check_quota_paused(active[1])
-          available = entries.reject { |_, k| check_circuit_open(k) || check_quota_paused(k) }
-          available = available.sort_by { |_, k| -score_provider(k) } if auto_switch && available.length > 1
-          if available.empty?
-            # Last resort: every provider is circuit-broken or quota-paused, but
-            # there is no alternative. Return all providers (active first) so the
-            # request loop keeps retrying instead of aborting with "No providers
-            # available". Circuit/quota state is still tracked; this only avoids a
-            # hard stop when there is nothing to fall back to.
-            entries.rotate(@active_index).map(&:first)
-          else
-            available.map(&:first)
-          end
-        else
-          others = entries.reject.with_index { |_, i| i == @active_index }
-            .reject { |_, k| check_circuit_open(k) }
-            .reject { |_, k| check_quota_paused(k) }
-          others = others.sort_by { |_, k| -score_provider(k) } if auto_switch && others.length > 1
-          [active.first, *others.map(&:first)]
-        end
+      unless @cached_ordered
+        @cached_ordered = build_ordered_providers(auto_switch)
+        @cached_auto_switch = auto_switch
       end
+      @cached_ordered
+    end
+  end
+
+  # CALLER MUST HOLD @lock.
+  def cached_exclusions_expired?(now)
+    @circuits.any? { |_, c| c.opened_at && now - c.opened_at > @circuit_cooldown } ||
+      @quota_pauses.any? { |_, qp| qp.paused_until && now >= qp.paused_until }
+  end
+
+  # CALLER MUST HOLD @lock. Builds the provider order for the given
+  # auto_switch mode (active first; others in config order or by score).
+  def build_ordered_providers(auto_switch)
+    entries = @providers.each_with_index.map { |p, i| [p, @keys[i]] }
+    active = entries[@active_index]
+    if check_circuit_open(active[1]) || check_quota_paused(active[1])
+      available = entries.reject { |_, k| check_circuit_open(k) || check_quota_paused(k) }
+      available = available.sort_by { |_, k| -score_provider(k) } if auto_switch && available.length > 1
+      if available.empty?
+        # Last resort: every provider is circuit-broken or quota-paused, but
+        # there is no alternative. Return all providers (active first) so the
+        # request loop keeps retrying instead of aborting with "No providers
+        # available". Circuit/quota state is still tracked; this only avoids a
+        # hard stop when there is nothing to fall back to.
+        entries.rotate(@active_index).map(&:first)
+      else
+        available.map(&:first)
+      end
+    else
+      others = entries.reject.with_index { |_, i| i == @active_index }
+        .reject { |_, k| check_circuit_open(k) }
+        .reject { |_, k| check_quota_paused(k) }
+      others = others.sort_by { |_, k| -score_provider(k) } if auto_switch && others.length > 1
+      [active.first, *others.map(&:first)]
     end
   end
 
@@ -180,7 +203,7 @@ class ProviderSelector
     # clamped to a finite penalty — see FAILED_PROBE_TTFT.
     ttft_v = ttft.to_f
     ttft_v = FAILED_PROBE_TTFT unless ttft_v.finite?
-    tps_v = tps ? tps.to_f : nil
+    tps_v = tps&.to_f
     tps_v = nil unless tps_v.nil? || tps_v.finite?
     @lock.synchronize do
       now = Time.now.to_f
@@ -376,7 +399,7 @@ class ProviderSelector
       median = percentile(tps_values, 0.5)
       p90 = percentile(tps_values, 0.9)
 
-      weighted = samples.filter_map { |s| s[:tps] && s[:tokens] && s[:tokens] > 0 ? [s[:tps], s[:tokens]] : nil }
+      weighted = samples.filter_map { |s| (s[:tps] && s[:tokens] && s[:tokens] > 0) ? [s[:tps], s[:tokens]] : nil }
       aggregate = weighted.empty? ? nil : weighted.sum { |tps, tok| tps * tok } / weighted.sum { |_tps, tok| tok }
 
       total_tokens = samples.sum { |s| s[:tokens] || 0 }
@@ -418,7 +441,7 @@ class ProviderSelector
           circuit_open: !@circuits[key]&.opened_at.nil?,
           last_success_at: last ? Time.at(last).iso8601 : nil,
           last_success_age_seconds: last ? (now - last).round(1) : nil,
-          quota_paused: qp&.paused_until && now < qp.paused_until ? true : false,
+          quota_paused: qp&.paused_until ? now < qp.paused_until : false,
           quota_pause_until: qp&.paused_until ? Time.at(qp.paused_until).iso8601 : nil,
           quota_pause_reason: qp&.reason
         }
@@ -584,7 +607,7 @@ class ProviderSelector
     if tps_samples.empty?
       avg_tps = 0.0
     else
-      weighted = tps_samples.filter_map { |s| s[:tokens] && s[:tokens] > 0 ? [s[:tps], s[:tokens]] : nil }
+      weighted = tps_samples.filter_map { |s| (s[:tokens] && s[:tokens] > 0) ? [s[:tps], s[:tokens]] : nil }
       avg_tps = weighted.empty? ? tps_samples.sum { |s| s[:tps] } / tps_samples.length : weighted.sum { |tps, tok| tps * tok } / weighted.sum { |_tps, tok| tok }
     end
     {avg_ttft: avg_ttft, avg_tps: avg_tps, sample_count: n}

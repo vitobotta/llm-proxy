@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "date"
+require "uri"
 require_relative "key_rotator"
 
 module ConfigValidator
@@ -39,13 +40,35 @@ module ConfigValidator
     errors = []
     warnings = []
 
-    errors << "Missing 'models' in config" unless config["models"]&.any?
-    errors << "Missing 'providers' in config" unless config["providers"]&.any?
+    unless config.is_a?(Hash)
+      return [["Config root must be a mapping of top-level settings (got #{config.class})"], warnings]
+    end
 
-    provider_keys = (config["providers"] || {}).keys
+    providers = config["providers"]
+    if providers.nil? || (providers.is_a?(Hash) && providers.empty?)
+      errors << "Missing 'providers' in config"
+      providers = {}
+    elsif !providers.is_a?(Hash)
+      errors << "'providers' must be a mapping of provider name to settings"
+      providers = {}
+    end
 
-    (config["providers"] || {}).each do |name, p|
-      next unless p.is_a?(Hash)
+    models = config["models"]
+    if models.nil? || (models.is_a?(Array) && models.empty?)
+      errors << "Missing 'models' in config"
+      models = []
+    elsif !models.is_a?(Array)
+      errors << "'models' must be a list of model definitions"
+      models = []
+    end
+
+    provider_keys = providers.keys
+
+    providers.each do |name, p|
+      unless p.is_a?(Hash)
+        errors << "Provider '#{name}' must be a mapping of settings"
+        next
+      end
       api_keys = p["api_keys"]
       if !api_keys.nil? && !api_keys.is_a?(Array)
         errors << "Provider '#{name}' api_keys must be a list of non-empty strings"
@@ -57,6 +80,9 @@ module ConfigValidator
         elsif api_keys.any? && p["api_key"].to_s.strip != ""
           warnings << "Provider '#{name}' sets both api_key and api_keys — api_keys takes precedence"
         end
+      end
+      if p.key?("api_key") && !p["api_key"].nil? && !p["api_key"].is_a?(String)
+        errors << "Provider '#{name}' api_key must be a string"
       end
       if KeyRotator.extract_keys(p).empty?
         errors << "Provider '#{name}' has no api_key (set api_key or a non-empty api_keys list)"
@@ -81,7 +107,11 @@ module ConfigValidator
       end
     end
 
-    (config["models"] || []).each do |m|
+    models.each do |m|
+      unless m.is_a?(Hash)
+        errors << "Model entry must be a mapping (got #{m.class})"
+        next
+      end
       unless m["name"]
         errors << "Model entry missing 'name'"
         next
@@ -89,11 +119,19 @@ module ConfigValidator
       if m.key?("context_length") && (!m["context_length"].is_a?(Integer) || m["context_length"] <= 0)
         errors << "Model '#{m["name"]}' has invalid context_length (must be positive integer)"
       end
-      unless m["providers"]&.any?
-        errors << "Model '#{m["name"]}' has no providers"
+      unless m["providers"].is_a?(Array) && m["providers"].any?
+        errors << if m["providers"].nil? || (m["providers"].is_a?(Array) && m["providers"].empty?)
+          "Model '#{m["name"]}' has no providers"
+        else
+          "Model '#{m["name"]}' providers must be a list"
+        end
         next
       end
       m["providers"].each do |p|
+        unless p.is_a?(Hash)
+          errors << "Model '#{m["name"]}' has a provider entry that is not a mapping"
+          next
+        end
         unless p["provider"]
           errors << "Model '#{m["name"]}' has a provider entry missing 'provider' key"
           next
@@ -121,12 +159,37 @@ module ConfigValidator
       end
     end
 
-    unless config["providers"]&.any?
+    # Duplicate model names silently clobber each other in ConfigStore's
+    # models map (`models[name] = ...`), leaving the earlier definition and
+    # its provider list dead. Reject them explicitly.
+    models.filter_map { |m| m["name"] if m.is_a?(Hash) }.tally.each do |name, count|
+      errors << "Duplicate model name '#{name}' defined #{count} times" if count > 1
+    end
+
+    unless providers.any?
       warnings << "No providers defined"
     end
 
-    if config.dig("auth", "token")
-      warnings << "Incoming request auth is enabled — clients must send Authorization: Bearer <token>"
+    auth = config["auth"]
+    if auth && !auth.is_a?(Hash)
+      errors << "'auth' must be a mapping"
+    else
+      token = config.dig("auth", "token")
+      if token.nil? || (token.is_a?(String) && token.strip.empty?)
+        warnings << "auth.token is not set — incoming requests are unauthenticated; set auth.token to protect the proxy"
+      end
+      %w[token metrics_token].each do |key|
+        next unless auth.is_a?(Hash) && auth.key?(key)
+        value = auth[key]
+        if !value.is_a?(String) || value.strip.empty?
+          errors << "auth.#{key} must be a non-empty string"
+        elsif value.strip.length < 16 || value.match?(/change[-_ ]?me|your[-_ ]?secret|placeholder/i)
+          warnings << "auth.#{key} looks like a placeholder or is shorter than 16 characters — use a long random value (e.g. `openssl rand -hex 32`)"
+        end
+      end
+      if token.is_a?(String) && !token.strip.empty?
+        warnings << "Incoming request auth is enabled — clients must send Authorization: Bearer <token>"
+      end
     end
 
     if (n = config.dig("retries", "max_attempts"))

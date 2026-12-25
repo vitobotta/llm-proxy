@@ -249,10 +249,22 @@ class ProbeProviderTest < Minitest::Test
         super()
         @messages = messages
       end
-      def info(m); @messages << [:info, m]; end
-      def error(m); @messages << [:error, m]; end
-      def warn(m); @messages << [:warn, m]; end
-      def debug(m); @messages << [:debug, m]; end
+
+      def info(m)
+        @messages << [:info, m]
+      end
+
+      def error(m)
+        @messages << [:error, m]
+      end
+
+      def warn(m)
+        @messages << [:warn, m]
+      end
+
+      def debug(m)
+        @messages << [:debug, m]
+      end
     end.new(@captured_logs)
     @provider_config = {"provider" => "test_prov", "model" => "m", "base_url" => "https://example.invalid/v1", "api_key" => "k"}
     @selector = TestProbeManager::FakeSelector.new([@provider_config])
@@ -365,7 +377,10 @@ class ProbeProviderTest < Minitest::Test
       alias_method :__orig_create_skip, :create_http
       alias_method :__orig_build_skip, :build_upstream_request
       define_method(:create_http) { |*_a, **_k| http_mock }
-      define_method(:build_upstream_request) { |*_a, **_k| built = true; [URI.parse("https://x"), Object.new] }
+      define_method(:build_upstream_request) { |*_a, **_k|
+        built = true
+        [URI.parse("https://x"), Object.new]
+      }
     end
 
     result = ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)

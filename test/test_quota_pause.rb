@@ -69,7 +69,9 @@ class TestExtractResetTime < Minitest::Test
 
   def make_response(body:, headers: {}, code: 429)
     r = FakeResponse.new(headers, body, code)
-    def r.[](k); headers[k]; end
+    def r.[](k)
+      headers[k]
+    end
     r
   end
 

@@ -74,6 +74,7 @@ Every incoming request follows this path:
 - **Periodic TPS logging** — rolling per-provider TPS summary every 5s (token-weighted aggregate, p50/p90)
 - **Prometheus `/metrics`** — request counts/durations, per-provider success/failure counters with a `reason` label, and a per-provider `upstream_ttft_seconds` histogram
 - **Structured JSON logs** — set `logging.format: json` to emit one JSON record per log line with `request_id` threaded through helper calls
+- **Request IDs** — every response carries an `X-Request-Id` header; include it when reporting an issue
 - **Per-provider detail endpoint** — `GET /v1/health/detail` returns per-model provider stats including active provider, TTFT/TPS metrics, quota pause state, and circuit breaker status
 
 ### 🔧 Operations
@@ -99,16 +100,18 @@ Every incoming request follows this path:
 
 ```bash
 bundle install
-cp config/config.yaml.example config/config.yaml    # then edit with real keys
+cp config/config.yaml.example config/config.yaml    # then edit with real keys and a real auth token
 bundle exec puma -C puma.rb
 ```
 
 Exposes `http://localhost:4567`.
 
+The example config ships with a placeholder `auth.token` so the proxy boots out of the box; replace it with a real secret (`openssl rand -hex 32`). Under `RACK_ENV=production` (the Puma default) the proxy refuses to start without an `auth.token`.
+
 ### Docker Compose
 
 ```bash
-cp config/config.yaml.example config/config.yaml     # then edit with real keys
+cp config/config.yaml.example config/config.yaml     # then edit with real keys and a real auth token
 docker compose up -d
 ```
 
@@ -123,9 +126,10 @@ docker compose up -d --build
 ## 📮 Usage
 
 ```bash
+# Replace <auth-token> with the auth.token value from config.yaml
 curl http://localhost:9234/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $AUTH_TOKEN" \
+  -H "Authorization: Bearer <auth-token>" \
   -d '{
     "model": "glm-5",
     "messages": [{"role": "user", "content": "Hello!"}]
@@ -220,7 +224,8 @@ Retry behaviour:
 6. EOF on stale connection gets 2 fast retries that do **not** count against attempts; then counts as a normal failure.
 7. Timeouts count as failures and trigger retry/backoff.
 8. Quota responses (429, 402, and 403 with quota body patterns) immediately pause the provider and fall through to the next one — no retry on the same provider. The provider is skipped until its stated reset time expires.
-9. 600s overall request deadline across all rounds.
+9. 600s overall request deadline across all rounds. Backoff sleeps — including an upstream `Retry-After` — are bounded by the deadline: a retry that would start after the deadline is skipped instead of holding the request open.
+10. Provider-side credential failures (401/403) are reported to the client as `502` with the failure summary, never as `401`/`403` — those would make the caller think its own proxy token was rejected.
 
 </details>
 
@@ -274,7 +279,7 @@ performance:
   auto_switch: false          # auto-switch active provider when better one found (requires probing_enabled)
   probe_interval: 3           # run background probe every N requests
   probe_max_per_minute: 60    # cap probe launches across all models (sliding 60s window; omit/0 = unlimited)
-  sample_window: 300          # seconds to keep probe/metrics samples for scoring (default: 300 = 5 min)
+  sample_window: 180          # seconds to keep probe/metrics samples for scoring (default: 180 = 3 min)
   config_poll_interval: 2     # seconds between config.yaml change checks (set 0 to disable hot-reload)
 ```
 
@@ -291,7 +296,9 @@ auth:
   metrics_token: "scrape-only-token"   # Optional separate token gating only /metrics
 ```
 
-`auth.token` is required in production — the proxy refuses to start without it — and optional in development. `/health` is always public so load balancers can probe it. `/v1/health/detail` requires authentication and returns detailed per-provider stats. `/metrics` is public by default; set `auth.metrics_token` to require a separate bearer token for Prometheus scraping. Token comparison is constant-time.
+`auth.token` is required in production — the proxy refuses to start without it — and optional in development. `/health` is always public so load balancers can probe it. `/v1/health/detail` requires authentication and returns detailed per-provider stats. `/metrics` is gated by `auth.metrics_token` when set; otherwise it falls back to `auth.token`, and is public only when neither is configured. Token comparison is constant-time.
+
+When `auth.token` is not configured (development), the proxy rejects cross-origin browser requests (`Origin` hostname different from the `Host` header) so a local unauthenticated proxy can't be driven by an arbitrary web page. Non-browser clients send no `Origin` header and are unaffected; same-host browser UIs are allowed. Under `RACK_ENV=production` with `auth.token` set, this guard is not needed because every path requires the bearer token.
 
 </details>
 
@@ -372,14 +379,14 @@ services:
       - ./data:/app/data
     restart: unless-stopped
     environment:
-      - RACK_ENV=production
+      - RACK_ENV=${RACK_ENV:-development}
       - CONFIG_FILE=/app/config/config.yaml
 ```
 
 Editable fields:
 - `ports` — change left side to remap host port.
 - `volumes` — mount your `config/` and `data/` directories from host. The `data/` mount preserves provider scoring state (TTFT/TPS samples, active-provider selection) across container restarts.
-- `environment` — add any env vars from the table above (e.g. `PUMA_MAX_THREADS=32`).
+- `environment` — add any env vars from the table above (e.g. `PUMA_MAX_THREADS=32`). Set `RACK_ENV=production` for exposed deployments: the proxy then refuses to boot without an `auth.token`.
 
 The image runs as a non-root user (UID 1000). Bind-mounted host directories must be writable by UID 1000, or set `user: "${UID}:${GID}"` in a `docker-compose.override.yml` to match the host UID.
 

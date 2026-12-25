@@ -33,7 +33,11 @@ class TestConfigWatcher < Minitest::Test
   end
 
   def teardown
-    ConfigWatcher.stop! rescue nil
+    begin
+      ConfigWatcher.stop!
+    rescue
+      nil
+    end
     sleep 0.05
     ConfigStore.singleton_class.class_eval do
       if method_defined?(:__orig_reload) || private_method_defined?(:__orig_reload)
@@ -161,5 +165,18 @@ class TestConfigWatcher < Minitest::Test
     sleep 0.15
 
     assert_equal before_count, ConfigStore.__reload_counter.size
+  end
+
+  def test_stale_expected_hash_does_not_swallow_a_later_change
+    ConfigWatcher.expecting_write!("content that never lands")
+    new_cfg = MOCK_CONFIG.merge("retries" => {"max_attempts" => 6, "backoff_base" => 1})
+    File.write(@config_path, YAML.dump(new_cfg))
+
+    before_count = ConfigStore.__reload_counter.size
+    ConfigWatcher.send(:check_and_reload)
+
+    assert_equal before_count + 1, ConfigStore.__reload_counter.size,
+      "a real change must reload even after an unrelated expected write was registered"
+    assert_nil ConfigWatcher.instance_variable_get(:@expected_hash)
   end
 end

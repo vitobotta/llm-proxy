@@ -102,6 +102,10 @@ module ConfigWatcher
         @expected_hash = nil
         return
       end
+      # Clear a stale expectation: a write whose content didn't match must not
+      # leave a suppression hash around that could later swallow a genuine
+      # change back to that content.
+      @expected_hash = nil
     end
 
     @last_hash = current_hash

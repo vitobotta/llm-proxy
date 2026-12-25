@@ -141,11 +141,10 @@ class TestStreaming < Minitest::Test
     assert_nil Streaming.compute_tps(100, 0.0, nil)
   end
 
-  def test_track_chunk_sets_thinking_timers
+  def test_timer_tracker_records_thinking_timers
     timers = Streaming::TimerTracker.new
     now = 100.0
-    cr = Streaming::ChunkResult.new(nil, true, false, false)
-    track_chunk!(cr, now, timers)
+    timers.record_thinking(now)
 
     assert_equal now, timers.first_thinking
     assert_equal now, timers.last_thinking
@@ -153,11 +152,10 @@ class TestStreaming < Minitest::Test
     assert timers.thinking_detected
   end
 
-  def test_track_chunk_sets_content_timers
+  def test_timer_tracker_records_content_timers
     timers = Streaming::TimerTracker.new
     now = 100.0
-    cr = Streaming::ChunkResult.new(nil, false, true, false)
-    track_chunk!(cr, now, timers)
+    timers.record_content(now)
 
     assert_equal now, timers.first_content
     assert_equal now, timers.last_content
@@ -165,12 +163,10 @@ class TestStreaming < Minitest::Test
     assert timers.content_detected
   end
 
-  def test_track_chunk_first_token_unchanged_on_subsequent_chunks
+  def test_timer_tracker_first_token_unchanged_on_subsequent_chunks
     timers = Streaming::TimerTracker.new
-    cr_think = Streaming::ChunkResult.new(nil, true, false, false)
-    track_chunk!(cr_think, 100.0, timers)
-    cr_content = Streaming::ChunkResult.new(nil, false, true, false)
-    track_chunk!(cr_content, 200.0, timers)
+    timers.record_thinking(100.0)
+    timers.record_content(200.0)
 
     assert_equal 100.0, timers.first_token
     assert_equal 200.0, timers.last_content
@@ -580,7 +576,7 @@ class TestStreaming < Minitest::Test
     tracker = Streaming::TimerTracker.new
     request_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
-    usage, _perf, _sd = Streaming.consume_stream(response, tracker: tracker,
+    _, _perf, _sd = Streaming.consume_stream(response, tracker: tracker,
       ttft_timeout: 100, request_start: request_start)
     assert tracker.first_token, "first_token should be set"
   end
@@ -656,13 +652,13 @@ class TestStreaming < Minitest::Test
     tracker = Streaming::TimerTracker.new
     request_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
-    usage, _perf, _sd = Streaming.consume_stream(response, tracker: tracker,
+    _, _perf, _sd = Streaming.consume_stream(response, tracker: tracker,
       ttft_timeout: 0.05, request_start: request_start, http: SimpleMockHTTP.new)
     assert tracker.first_token, "first_token should be set"
   end
 
   def test_parse_chunk_detects_responses_output_text_delta
-    chunk = %q(data: {"type":"response.output_text.delta","delta":"Hello"}) + "\n\n"
+    chunk = 'data: {"type":"response.output_text.delta","delta":"Hello"}' + "\n\n"
     cr = Streaming.parse_chunk(chunk)
     assert cr.has_responses_delta
     assert cr.has_content
@@ -670,7 +666,7 @@ class TestStreaming < Minitest::Test
   end
 
   def test_parse_chunk_reasoning_delta_not_thinking_without_env
-    chunk = %q(data: {"type":"response.reasoning_text.delta","delta":"Hmm..."}) + "\n\n"
+    chunk = 'data: {"type":"response.reasoning_text.delta","delta":"Hmm..."}' + "\n\n"
     cr = Streaming.parse_chunk(chunk)
     refute cr.has_thinking
     assert cr.has_responses_delta
@@ -679,7 +675,7 @@ class TestStreaming < Minitest::Test
   def test_parse_chunk_reasoning_delta_thinking_with_env
     old = ENV["RESPONSES_ENABLE_THINKING_TRACKING"]
     ENV["RESPONSES_ENABLE_THINKING_TRACKING"] = "1"
-    chunk = %q(data: {"type":"response.reasoning_text.delta","delta":"Hmm..."}) + "\n\n"
+    chunk = 'data: {"type":"response.reasoning_text.delta","delta":"Hmm..."}' + "\n\n"
     cr = Streaming.parse_chunk(chunk)
     assert cr.has_thinking
   ensure
@@ -692,7 +688,7 @@ class TestStreaming < Minitest::Test
 
   def test_parse_chunk_responses_completed_nested_usage
     usage = {"output_tokens" => 7, "input_tokens" => 3}
-    chunk = 'data: {"type":"response.completed","response":{"usage":' + usage.to_json + '}}' + "\n\n"
+    chunk = 'data: {"type":"response.completed","response":{"usage":' + usage.to_json + "}}" + "\n\n"
     cr = Streaming.parse_chunk(chunk)
     assert cr.is_responses
     assert_equal usage, cr.usage
@@ -700,21 +696,21 @@ class TestStreaming < Minitest::Test
 
   def test_parse_chunk_responses_completed_top_level_usage
     usage = {"output_tokens" => 5, "input_tokens" => 2}
-    chunk = 'data: {"type":"response.completed","usage":' + usage.to_json + '}' + "\n\n"
+    chunk = 'data: {"type":"response.completed","usage":' + usage.to_json + "}" + "\n\n"
     cr = Streaming.parse_chunk(chunk)
     assert cr.is_responses
     assert_equal usage, cr.usage
   end
 
   def test_parse_chunk_responses_completed_null_usage_not_responses
-    chunk = %q(data: {"type":"response.completed","response":{"usage":null}}) + "\n\n"
+    chunk = 'data: {"type":"response.completed","response":{"usage":null}}' + "\n\n"
     cr = Streaming.parse_chunk(chunk)
     refute cr.is_responses
     assert_nil cr.usage
   end
 
   def test_parse_chunk_responses_output_item_done_sets_delta
-    chunk = %q(data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message"}}) + "\n\n"
+    chunk = 'data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message"}}' + "\n\n"
     cr = Streaming.parse_chunk(chunk)
     assert cr.has_responses_delta
   end
@@ -821,7 +817,6 @@ class TestStreaming < Minitest::Test
     assert cr.is_responses
     assert_equal({"output_tokens" => 3}, cr.usage, "null usage later in the chunk must not clobber a parsed hash")
   end
-
 end
 # --- Mock helpers ---
 
@@ -836,9 +831,17 @@ class MockResponse
 end
 
 class SimpleMockHTTP
-  def initialize; @closed = false; end
-  def close; @closed = true; end
-  def closed?; @closed; end
+  def initialize
+    @closed = false
+  end
+
+  def close
+    @closed = true
+  end
+
+  def closed?
+    @closed
+  end
 end
 
 class MockBlockingResponse

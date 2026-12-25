@@ -525,6 +525,7 @@ class TestProviderSelector < Minitest::Test
     assert_equal 2, m[:n]
     assert_equal 100, m[:total_tokens]
   end
+
   def test_rolling_tps_percentile_filter_excludes_short_samples
     # Short request (10 tokens, high TPS) should be excluded from
     # median/p90 but still counted in n and total_tokens.
@@ -554,5 +555,83 @@ class TestProviderSelector < Minitest::Test
     assert_nil m[:median]
     assert_nil m[:p90]
     refute_nil m[:aggregate], "aggregate should still be computed from token-weighted mean"
+  end
+
+  def test_ordered_providers_cache_respects_auto_switch_flag
+    providers = [
+      {"provider" => "prov_a", "model" => "m-a", "base_url" => "https://a.example.com/v1", "api_key" => "ka"},
+      {"provider" => "prov_b", "model" => "m-b", "base_url" => "https://b.example.com/v1", "api_key" => "kb"},
+      {"provider" => "prov_c", "model" => "m-c", "base_url" => "https://c.example.com/v1", "api_key" => "kc"}
+    ]
+    model_config = {"name" => "multi", "providers" => [
+      {"provider" => "prov_a", "model" => "m-a", "primary" => true},
+      {"provider" => "prov_b", "model" => "m-b"},
+      {"provider" => "prov_c", "model" => "m-c"}
+    ]}
+    s = ProviderSelector.new("multi", providers, model_config: model_config)
+    3.times { s.update_metrics("prov_b", 5.0, 5.0, tokens: 100) }
+    3.times { s.update_metrics("prov_c", 0.1, 90.0, tokens: 100) }
+
+    config_order = s.ordered_providers(auto_switch: false).map { |p| p["provider"] }
+    assert_equal %w[prov_a prov_b prov_c], config_order
+
+    score_order = s.ordered_providers(auto_switch: true).map { |p| p["provider"] }
+    assert_equal "prov_a", score_order.first, "active provider stays first while healthy"
+    assert_equal %w[prov_c prov_b], score_order[1..],
+      "auto_switch must rank others by score even when the flag toggles on a warm cache"
+  end
+
+  def test_persist_active_provider_preserves_config_file_permissions
+    require_relative "../lib/config_store"
+    mock_path = File.join(__dir__, "tmp_perm_config_#{Process.pid}.yaml")
+    old_method = ProviderSelector.method(:config_path)
+    begin
+      cfg = MOCK_CONFIG.merge(
+        "models" => [{
+          "name" => "test-model",
+          "providers" => [
+            {"provider" => "prov_a", "model" => "model-a", "primary" => true},
+            {"provider" => "prov_b", "model" => "model-b"}
+          ]
+        }]
+      )
+      File.write(mock_path, YAML.dump(cfg))
+      File.chmod(0o600, mock_path)
+      ProviderSelector.define_singleton_method(:config_path) { mock_path }
+
+      ProviderSelector.persist_active_provider("test-model", 1, logger: NullLogger.new)
+
+      assert_equal 0o600, File.stat(mock_path).mode & 0o777,
+        "rewriting config.yaml must not widen permissions on a file holding API keys"
+      raw = YAML.unsafe_load_file(mock_path)
+      assert raw["models"].first["providers"][1]["primary"], "active provider must be marked primary"
+    ensure
+      ProviderSelector.define_singleton_method(:config_path, old_method)
+      File.delete(mock_path) if File.exist?(mock_path)
+    end
+  end
+
+  def test_persist_active_provider_ignores_out_of_range_index
+    require_relative "../lib/config_store"
+    mock_path = File.join(__dir__, "tmp_oob_config_#{Process.pid}.yaml")
+    old_method = ProviderSelector.method(:config_path)
+    begin
+      cfg = MOCK_CONFIG.merge(
+        "models" => [{
+          "name" => "test-model",
+          "providers" => [{"provider" => "prov_a", "model" => "model-a"}]
+        }]
+      )
+      original = YAML.dump(cfg)
+      File.write(mock_path, original)
+      ProviderSelector.define_singleton_method(:config_path) { mock_path }
+
+      ProviderSelector.persist_active_provider("test-model", 99, logger: NullLogger.new)
+
+      assert_equal original, File.read(mock_path), "out-of-range index must not corrupt the config file"
+    ensure
+      ProviderSelector.define_singleton_method(:config_path, old_method)
+      File.delete(mock_path) if File.exist?(mock_path)
+    end
   end
 end

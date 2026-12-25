@@ -61,13 +61,14 @@ module ConfigStore
 
   def self.reload!(logger:)
     raw = load_yaml_file(config_path)
-    errors, warnings = ConfigValidator.validate(raw, logger)
+    # ConfigValidator.validate already logs warnings; don't log them twice.
+    errors, = ConfigValidator.validate(raw, logger)
     unless errors.empty?
       errors.each { |e| logger.error("Config reload error: #{e}") }
       logger.warn("Config reload skipped — keeping last good configuration")
       return false
     end
-    warnings.each { |w| logger.warn("Config warning: #{w}") }
+    # ConfigValidator.validate already logs warnings; don't log them twice.
 
     load!(raw, logger: logger)
     HTTPSupport.clear_uri_cache! if defined?(HTTPSupport)
@@ -129,6 +130,7 @@ module ConfigStore
   end
 
   def self.selector(name) = @data[:selectors][name]
+
   def self.update_settings!(app)
     snapshot = @data
     app.set :max_attempts, snapshot[:max_attempts]
@@ -202,7 +204,7 @@ module ConfigStore
       tps_log_interval: raw.dig("metrics", "tps_log", "interval") || TpsReporter::DEFAULT_INTERVAL,
       tps_log_activity_window: raw.dig("metrics", "tps_log", "activity_window") || TpsReporter::DEFAULT_ACTIVITY_WINDOW,
       tps_log_eval_window: raw.dig("metrics", "tps_log", "eval_window") || TpsReporter::DEFAULT_EVAL_WINDOW,
-      tps_log_min_tokens: raw.dig("metrics", "tps_log", "min_tokens") || TpsReporter::DEFAULT_MIN_TOKENS,
+      tps_log_min_tokens: raw.dig("metrics", "tps_log", "min_tokens") || TpsReporter::DEFAULT_MIN_TOKENS
     }
   end
 
@@ -226,7 +228,8 @@ module ConfigStore
       o["provider"] == n["provider"] &&
         o["base_url"] == n["base_url"] &&
         o["model"] == n["model"] &&
-        o["api_keys"] == n["api_keys"]
+        o["api_keys"] == n["api_keys"] &&
+        o["headers"] == n["headers"]
     end
   end
 
