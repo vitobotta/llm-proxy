@@ -210,6 +210,46 @@ class TestRequestHelpers < Minitest::Test
     end
   end
 
+  def test_allows_ipv6_same_host_origin
+    res = post_echo('{"model":"m1"}', {
+      "HTTP_HOST" => "[::1]:9234",
+      "HTTP_ORIGIN" => "http://[::1]:3000"
+    })
+    assert_equal 200, res.status
+  end
+
+  def test_rejects_ipv6_cross_origin
+    res = post_echo('{"model":"m1"}', {
+      "HTTP_HOST" => "[::1]:9234",
+      "HTTP_ORIGIN" => "http://[::2]:9234"
+    })
+    assert_equal 403, res.status
+  end
+
+  def test_allows_ip_literal_hosts
+    ["192.168.1.50:9234", "8.8.8.8:9234"].each do |host|
+      res = get("/v1/models", {"HTTP_HOST" => host})
+      assert_equal 200, res.status, "#{host} is an IP literal and must be allowed"
+    end
+  end
+
+  def test_allows_wildcard_localhost_subdomain
+    assert_equal 200, get("/v1/models", {"HTTP_HOST" => "foo.localhost:9234"}).status
+  end
+
+  def test_rejects_localhost_suffix_spoofing
+    res = get("/v1/models", {"HTTP_HOST" => "localhost.attacker.example"})
+    assert_equal 403, res.status
+  end
+
+  def test_rejects_forwarded_host_spoofing_without_origin
+    res = get("/v1/models", {
+      "HTTP_HOST" => "attacker.example",
+      "HTTP_X_FORWARDED_HOST" => "localhost"
+    })
+    assert_equal 403, res.status
+  end
+
   def test_allows_configured_allowed_hosts
     configure(allowed_hosts: ["mybox.tailnet.ts.net"])
     assert_equal 200, get("/v1/models", {"HTTP_HOST" => "mybox.tailnet.ts.net:9234"}).status
@@ -221,6 +261,13 @@ class TestRequestHelpers < Minitest::Test
       "HTTP_HOST" => "mybox.tailnet.ts.net:9234",
       "HTTP_ORIGIN" => "https://evil.example"
     }).status
+  end
+
+  def test_allowed_hosts_requires_exact_match
+    configure(allowed_hosts: ["mybox.tailnet.ts.net"])
+    ["evilmybox.tailnet.ts.net", "other.example"].each do |host|
+      assert_equal 403, get("/v1/models", {"HTTP_HOST" => host}).status, "#{host} must not match"
+    end
   end
 
   # -- authorize_request! wiring --------------------------------------

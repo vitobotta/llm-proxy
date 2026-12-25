@@ -342,6 +342,18 @@ class TestHTTPSupport < Minitest::Test
     assert_equal "quota_exhausted", err.reason
   end
 
+  def test_handle_upstream_error_quota_reset_time_uses_full_body
+    app = MockApp.new
+    body = '{"error":{"message":"' + "x" * 5000 + '","retry_after_ms":90000}}'
+    response = MockErrorResponse.new(code: 429, body: body)
+
+    err = assert_raises(HTTPSupport::QuotaExhaustedError) do
+      app.handle_upstream_error(response, "[test]")
+    end
+
+    assert_in_delta Time.now.to_f + 90, err.reset_time, 5
+  end
+
   def test_graceful_shutdown_trap_is_trap_safe
     require "open3"
     require "rbconfig"
@@ -361,6 +373,55 @@ class TestHTTPSupport < Minitest::Test
     assert_equal 0, status.exitstatus, "stderr: #{stderr}"
     assert_equal 1, stdout.scan("Shutting down gracefully...").size, stdout
     refute_match(/trap context|ThreadError/, stderr)
+  end
+
+  def test_graceful_shutdown_stops_watcher_before_saving_state
+    require "open3"
+    require "rbconfig"
+    script = <<~RUBY
+      require "logger"
+      require "./lib/http_support"
+      module ConfigWatcher
+        def self.stop!; puts "watcher stopped"; end
+      end
+      module StatePersistence
+        def self.save(logger:); puts "state saved"; end
+      end
+      $stdout.sync = true
+      HTTPSupport.setup_graceful_shutdown!(Logger.new($stdout), {})
+      Process.kill("TERM", Process.pid)
+      sleep 2
+    RUBY
+    stdout, stderr, status = Open3.capture3(
+      RbConfig.ruby, "-I.", "-e", script,
+      chdir: File.expand_path("..", __dir__)
+    )
+
+    assert_equal 0, status.exitstatus, "stderr: #{stderr}"
+    assert_equal 1, stdout.scan("watcher stopped").size, stdout
+    assert_equal 1, stdout.scan("state saved").size, stdout
+    assert_operator stdout.index("watcher stopped"), :<, stdout.index("state saved"), stdout
+  end
+
+  def test_at_exit_stops_config_watcher
+    require "open3"
+    require "rbconfig"
+    script = <<~RUBY
+      require "logger"
+      require "./lib/http_support"
+      module ConfigWatcher
+        def self.stop!; puts "watcher stopped"; end
+      end
+      $stdout.sync = true
+      HTTPSupport.setup_graceful_shutdown!(Logger.new($stdout), {})
+    RUBY
+    stdout, stderr, status = Open3.capture3(
+      RbConfig.ruby, "-I.", "-e", script,
+      chdir: File.expand_path("..", __dir__)
+    )
+
+    assert_equal 0, status.exitstatus, "stderr: #{stderr}"
+    assert_equal 1, stdout.scan("watcher stopped").size, stdout
   end
 
   def test_build_upstream_request_merges_provider_headers

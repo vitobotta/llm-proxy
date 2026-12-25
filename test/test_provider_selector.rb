@@ -782,11 +782,31 @@ class TestProviderSelector < Minitest::Test
       {"provider" => "p_a", "model" => "large", "base_url" => "https://a.example.com/v1", "api_key" => "k"}
     ]
     model_config = {"name" => "dup", "providers" => [
+      {"provider" => "p_a", "model" => "small", "primary" => true},
+      {"provider" => "p_a", "model" => "large"}
+    ]}
+    sel = ProviderSelector.new("dup", providers, model_config: model_config)
+    sel.instance_variable_set(:@active_index, 1)
+    state = JSON.parse(JSON.generate(sel.to_state))
+    fresh = ProviderSelector.new("dup", providers, model_config: model_config)
+
+    fresh.restore_state!(state)
+
+    assert_equal "large", fresh.ordered_providers(auto_switch: false).first["model"]
+  end
+
+  def test_restore_state_without_active_key_uses_config_primary_duplicate
+    providers = [
+      {"provider" => "p_a", "model" => "small", "base_url" => "https://a.example.com/v1", "api_key" => "k"},
+      {"provider" => "p_a", "model" => "large", "base_url" => "https://a.example.com/v1", "api_key" => "k"}
+    ]
+    model_config = {"name" => "dup", "providers" => [
       {"provider" => "p_a", "model" => "small"},
       {"provider" => "p_a", "model" => "large", "primary" => true}
     ]}
     sel = ProviderSelector.new("dup", providers, model_config: model_config)
     state = JSON.parse(JSON.generate(sel.to_state))
+    state.delete("active_key")
     fresh = ProviderSelector.new("dup", providers, model_config: model_config)
 
     fresh.restore_state!(state)

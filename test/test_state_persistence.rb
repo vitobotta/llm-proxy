@@ -60,6 +60,8 @@ class TestStatePersistence < Minitest::Test
 
     state = {
       "active_provider" => "prov_b",
+      "config_primary" => "prov_a",
+      "config_auto_switch" => false,
       "samples" => {
         "prov_b" => [
           {"ttft" => 0.5, "tps" => 120.0, "ts" => Time.now.to_f - 10},
@@ -617,6 +619,8 @@ class TestStatePersistence < Minitest::Test
         "models" => {
           "test-model" => {
             "active_provider" => "prov_b",
+            "config_primary" => "prov_a",
+            "config_auto_switch" => false,
             "samples" => {},
             "circuits" => {},
             "quota_pauses" => {},
@@ -662,6 +666,71 @@ class TestStatePersistence < Minitest::Test
       end
       ENV["STATE_DIR"] = old_env
     end
+  end
+
+  def test_persist_active_index_records_written_primary_for_state
+    auto_config = {"name" => "test-model", "auto_switch" => true, "providers" => [
+      {"provider" => "prov_a", "model" => "m-a", "primary" => true},
+      {"provider" => "prov_b", "model" => "m-b"}
+    ]}
+    mock_path = File.join(@tmpdir, "config.yaml")
+    File.write(mock_path, YAML.dump({"models" => [auto_config]}))
+    old_method = ProviderSelector.method(:config_path)
+    begin
+      ProviderSelector.define_singleton_method(:config_path) { mock_path }
+      sel = ProviderSelector.new("test-model", @providers, model_config: auto_config)
+      sel.instance_variable_set(:@active_index, 1)
+      sel.persist_active_index(logger: NullLogger.new)
+
+      state = JSON.parse(JSON.generate(sel.to_state))
+      assert_equal "prov_b", state["config_primary"]
+      persisted = YAML.safe_load_file(mock_path)
+      assert_equal true, persisted["models"][0]["providers"][1]["primary"]
+
+      moved_config = {"name" => "test-model", "auto_switch" => true, "providers" => [
+        {"provider" => "prov_a", "model" => "m-a", "primary" => true},
+        {"provider" => "prov_b", "model" => "m-b"}
+      ]}
+      fresh = ProviderSelector.new("test-model", @providers, model_config: moved_config)
+      fresh.restore_state!(state)
+      assert_equal "prov_a", fresh.active_provider_name,
+        "operator edit back to primary a must win over the shutdown write"
+    ensure
+      ProviderSelector.define_singleton_method(:config_path, old_method)
+    end
+  end
+
+  def test_restore_skips_state_without_config_primary
+    config_b = {"name" => "test-model", "providers" => [
+      {"provider" => "prov_a", "model" => "m-a"},
+      {"provider" => "prov_b", "model" => "m-b", "primary" => true}
+    ]}
+    sel = ProviderSelector.new("test-model", @providers, model_config: config_b)
+    sel.restore_state!({"active_provider" => "prov_a", "samples" => {}, "circuits" => {}})
+    assert_equal "prov_b", sel.active_provider_name
+  end
+
+  def test_restore_applies_saved_selection_when_config_primary_matches
+    sel = ProviderSelector.new("test-model", @providers, model_config: @model_config)
+    sel.instance_variable_set(:@active_index, 1)
+    state = JSON.parse(JSON.generate(sel.to_state))
+    fresh = ProviderSelector.new("test-model", @providers, model_config: @model_config)
+    fresh.restore_state!(state)
+    assert_equal "prov_b", fresh.active_provider_name
+  end
+
+  def test_restore_skips_saved_selection_when_auto_switch_disabled
+    auto_config = {"name" => "test-model", "auto_switch" => true, "providers" => [
+      {"provider" => "prov_a", "model" => "m-a", "primary" => true},
+      {"provider" => "prov_b", "model" => "m-b"}
+    ]}
+    sel = ProviderSelector.new("test-model", @providers, model_config: auto_config)
+    sel.instance_variable_set(:@active_index, 1)
+    state = JSON.parse(JSON.generate(sel.to_state))
+    manual_config = {"name" => "test-model", "auto_switch" => false, "providers" => auto_config["providers"]}
+    fresh = ProviderSelector.new("test-model", @providers, model_config: manual_config)
+    fresh.restore_state!(state)
+    assert_equal "prov_a", fresh.active_provider_name
   end
 
   def test_restore_honours_primary_edit_made_while_stopped

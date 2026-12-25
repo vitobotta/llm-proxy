@@ -157,7 +157,7 @@ module RequestHelpers
     origin = request.env["HTTP_ORIGIN"]
     return if origin.nil? || origin.empty?
     origin_host = begin
-      URI.parse(origin).host
+      URI.parse(origin).hostname
     rescue URI::InvalidURIError
       nil
     end

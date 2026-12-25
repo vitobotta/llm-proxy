@@ -59,6 +59,10 @@ module ConfigValidator
       v = config[k]
       errors << "'#{k}' must be a mapping" unless v.nil? || v.is_a?(Hash)
     end
+    if config["metrics"].is_a?(Hash)
+      tps_log = config["metrics"]["tps_log"]
+      errors << "'metrics.tps_log' must be a mapping" unless tps_log.nil? || tps_log.is_a?(Hash)
+    end
     return [errors, warnings] unless errors.empty?
 
     providers = config["providers"]

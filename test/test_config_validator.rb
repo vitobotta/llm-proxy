@@ -459,9 +459,16 @@ class TestConfigValidator < Minitest::Test
   # -- section mapping validation ------------------------------------
 
   def test_rejects_scalar_sections_without_raising
-    [["auth", false], ["performance", false], ["retries", 3], ["logging", "info"]].each do |key, value|
-      errors, _ = validate(base.merge(key => value))
+    %w[auth retries timeouts performance limits metrics logging tracking server].each do |key|
+      errors, _ = validate(base.merge(key => false))
       assert(errors.any? { |e| e.include?("'#{key}' must be a mapping") }, "#{key}: #{errors.inspect}")
+    end
+  end
+
+  def test_rejects_scalar_metrics_tps_log_without_raising
+    [false, 3].each do |value|
+      errors, _ = validate(base.merge("metrics" => {"tps_log" => value}))
+      assert(errors.any? { |e| e.include?("'metrics.tps_log' must be a mapping") }, "#{value.inspect}: #{errors.inspect}")
     end
   end
 

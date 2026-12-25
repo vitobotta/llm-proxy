@@ -187,7 +187,44 @@ class TestRetryLogic < Minitest::Test
     refute result[:success]
     assert_equal "retry_after", result[:quota_pause_reason]
     assert_in_delta Time.now.to_f + 3600, result[:quota_pause_until], 10
+    assert_match(/Rate limited: retry after 3600s/, result[:error])
     assert_empty app.slept, "must not sleep past the request deadline"
+  end
+
+  def test_retry_after_beyond_deadline_pauses_on_last_attempt
+    app = MockApp.new(max_attempts: 1)
+    error = HTTPSupport::RetryableError.new("x", retry_after: 3600)
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 5) do
+      raise error
+    end
+
+    refute result[:success]
+    assert_equal "retry_after", result[:quota_pause_reason]
+    assert_in_delta Time.now.to_f + 3600, result[:quota_pause_until], 10
+    assert_empty app.slept
+  end
+
+  def test_retry_after_pause_is_capped_to_max_retry_after
+    app = MockApp.new(max_attempts: 3)
+    error = HTTPSupport::RetryableError.new("x", retry_after: 10**9)
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 5) do
+      raise error
+    end
+
+    refute result[:success]
+    assert_equal "retry_after", result[:quota_pause_reason]
+    assert_in_delta Time.now.to_f + HTTPSupport::MAX_RETRY_AFTER, result[:quota_pause_until], 10
+  end
+
+  def test_retryable_error_without_retry_after_reports_one_attempt
+    app = MockApp.new(max_attempts: 3, backoff_base: 1)
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 0.001) do
+      raise HTTPSupport::RetryableError.new("x")
+    end
+
+    refute result[:success]
+    assert_match(/Failed after 1 attempt\b/, result[:error])
+    assert_empty app.slept
   end
 
   def test_ttft_timeout_branch_respects_deadline

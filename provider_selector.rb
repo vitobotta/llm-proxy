@@ -120,6 +120,7 @@ class ProviderSelector
     @total_requests = @keys.each_with_object({}) { |k, h| h[k] = 0 }
     @last_success_at = @keys.each_with_object({}) { |k, h| h[k] = nil }
     @model_config = model_config
+    @written_primary_key = nil
   end
 
   # Resolves a provider entry (its config hash) or a bare provider name to
@@ -280,11 +281,13 @@ class ProviderSelector
   end
 
   def persist_active_index(logger: nil)
-    auto_switch, idx = @lock.synchronize do
-      [@model_config&.dig("auto_switch") == true, @active_index]
+    auto_switch, idx, key = @lock.synchronize do
+      [@model_config&.dig("auto_switch") == true, @active_index, @keys[@active_index]]
     end
     return unless auto_switch
-    self.class.persist_active_provider(@model_name, idx, logger: logger)
+    written = self.class.persist_active_provider(@model_name, idx, logger: logger)
+    @lock.synchronize { @written_primary_key = key } if written
+    written
   end
 
   def record_failure(provider_name)
@@ -365,6 +368,9 @@ class ProviderSelector
       # Track the latest model config so persist_active_index sees current
       # auto_switch settings after a hot-reload, not boot-time values.
       @model_config = model_config
+      # The config now carries the primary written by the last shutdown (or
+      # the operator's edit), so the remembered write is stale.
+      @written_primary_key = nil
       if new_idx != @active_index
         @active_index = new_idx
         @cached_ordered = nil
@@ -466,7 +472,8 @@ class ProviderSelector
       {
         active_provider: @providers[@active_index]["provider"],
         active_key: @keys[@active_index],
-        config_primary: @keys[find_initial_active_index(@model_config)],
+        config_primary: @written_primary_key || @keys[find_initial_active_index(@model_config)],
+        config_auto_switch: @model_config&.dig("auto_switch") == true,
         samples: @samples.transform_values do |arr|
           arr.map { |s| sample_to_hash(s) }
         end,
@@ -486,13 +493,16 @@ class ProviderSelector
       now = Time.now.to_f
       if state.key?("active_provider")
         current_primary = @keys[find_initial_active_index(@model_config)]
+        current_auto_switch = @model_config&.dig("auto_switch") == true
         saved_primary = state["config_primary"]
+        saved_auto_switch = state.key?("config_auto_switch") ? state["config_auto_switch"] == true : current_auto_switch
         # Only overlay the saved selection while the operator's primary flag
-        # is unchanged. If config.yaml's primary moved while the proxy was
-        # stopped, the edit wins; an unchanged config still recovers the saved
-        # selection after a crash. State files written before config_primary
-        # existed are treated as unchanged for backward compatibility.
-        if saved_primary.nil? || saved_primary == current_primary
+        # and auto_switch mode are unchanged. If either moved while the proxy
+        # was stopped, the edit wins; an unchanged config still recovers the
+        # saved selection after a crash. State files written before
+        # config_primary existed are not restored: main always booted the
+        # config primary, so those files never restored a switch.
+        if saved_primary == current_primary && saved_auto_switch == current_auto_switch
           idx = nil
           if state["active_key"]
             key_idx = @keys.index(state["active_key"])

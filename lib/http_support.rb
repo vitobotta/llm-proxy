@@ -678,7 +678,7 @@ module HTTPSupport
       rescue RetryableError => e
         if e.retry_after && e.retry_after > 0
           wait = [e.retry_after, MAX_RETRY_AFTER].min
-          if attempts < settings.max_attempts && deadline_exceeded?(deadline, wait)
+          if deadline_exceeded?(deadline, wait)
             pause_until = Time.now.to_f + wait
             settings.logger.warn("#{log_prefix} Retry-After #{wait.round(1)}s exceeds remaining deadline; pausing provider until #{Time.at(pause_until).utc.iso8601}")
             return {success: false, error: "Rate limited: retry after #{wait.round}s", status: 503, quota_pause_until: pause_until, quota_pause_reason: "retry_after"}

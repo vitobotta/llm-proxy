@@ -19,7 +19,7 @@ cp config/config.yaml.example config/config.yaml   # then edit with real keys an
 docker compose up -d                 # listens on :9234
 ```
 
-Under `RACK_ENV=production` (the Puma default) the proxy refuses to boot without an `auth.token`. The compose file defaults to `RACK_ENV=development` so local runs work without one; set `RACK_ENV=production` for exposed deployments.
+Under `RACK_ENV=production` (the Puma default) the proxy refuses to boot with a missing, placeholder, or shorter than 16-character `auth.token`. The compose file defaults to `RACK_ENV=development` so local runs work with the example placeholder; set `RACK_ENV=production` for exposed deployments.
 
 Config is mounted from host (`./config:/app/config` — mounted as a directory, not a single file, to avoid inode breakage when editors do atomic writes on Linux) so edits apply without rebuild. To rebuild after code changes:
 
@@ -67,8 +67,8 @@ docker compose up -d --build
 - **`ProviderSelector` mutates `config.yaml`** — at graceful shutdown the active provider is persisted as `primary: true`; nothing is written at switch time. This is by design, not a side effect to "fix".
 - **Pre-warm** runs at boot: `HTTPSupport.prewarm_connections!` opens and keeps HTTP connections alive.
 - **Graceful shutdown** registered via `HTTPSupport.setup_graceful_shutdown!` — cleans connection pools on SIGINT/SIGTERM, stops background threads and saves selector state.
-- **Origin guard** — in unauthenticated development mode, requests whose raw `Host` is not `localhost`, a loopback IP, or in `server.allowed_hosts` are rejected (403), and browser `Origin` headers must match that host; cross-origin browser requests are rejected (403) so a local proxy can't be driven by arbitrary web pages or DNS rebinding.
-- **State restore precedence** — saved selector state is overlaid after realigning with config only when the config's `primary` flag still matches the saved `config_primary`; an operator edit made while stopped wins, while an unchanged config recovers the saved `active_provider` after a crash.
+- **Origin guard** — in unauthenticated development mode, requests whose raw `Host` is not `localhost`, `*.localhost`, an IP literal, or in `server.allowed_hosts` are rejected (403) on every path including `/health`, and browser `Origin` headers must match that host; cross-origin browser requests are rejected (403) so a local proxy can't be driven by arbitrary web pages or DNS rebinding.
+- **State restore precedence** — saved selector state is overlaid after realigning with config only when the config's `primary` flag still matches the saved `config_primary` and the `auto_switch` mode still matches the saved `config_auto_switch`; an operator edit made while stopped wins, while an unchanged config recovers the saved `active_provider` after a crash.
 
 ### Chunk parsing
 
@@ -80,7 +80,7 @@ docker compose up -d --build
 - **Quota responses** — 429/402/quota-403 raise `QuotaExhaustedError` immediately; no retry on the same provider, it falls through to the next one and the provider is quota-paused.
 - **Request deadline** — 600s overall limit across all fallback rounds. Backoff sleeps, including an upstream `Retry-After`, are bounded by the deadline.
 - **Circular fallback rounds** (`max_rounds`, default 3) — each round re-evaluates the provider order and retries each provider `max_attempts` times with exponential backoff between rounds.
-- **Provider-side auth failures surface as 502** — a last attempt that got 401/403 from a provider maps to 502 so the caller doesn't confuse it with its own bearer token being rejected.
+- **Provider-side auth failures surface as 502** — a last attempt that got 401/403 from a provider maps to 502 so the caller doesn't confuse it with its own bearer token being rejected. Streaming requests have already committed HTTP 200 SSE headers, so they receive the same failure summary as an in-band error event.
 
 ### Connection lifecycle
 

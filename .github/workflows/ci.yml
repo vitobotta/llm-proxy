@@ -9,6 +9,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -26,6 +27,7 @@ jobs:
 
   docker-build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -46,9 +48,14 @@ jobs:
           cp config/config.yaml.example config/config.yaml
           # Production refuses the shipped placeholder token, so prove that
           # first, then write a real secret into the copied config.
-          if docker run --rm -e RACK_ENV=production \
-            -v "$PWD/config:/app/config" llm-proxy:ci > /dev/null 2>&1; then
-            echo "placeholder auth.token must be refused in production"
+          set +e
+          timeout 60 docker run --rm -e RACK_ENV=production \
+            -v "$PWD/config:/app/config" llm-proxy:ci > /tmp/placeholder-check.log 2>&1
+          status=$?
+          set -e
+          if [ "$status" -ne 78 ]; then
+            cat /tmp/placeholder-check.log
+            echo "placeholder auth.token must be refused with exit 78 in production (got $status)"
             exit 1
           fi
           BEARER="$(openssl rand -hex 32)"

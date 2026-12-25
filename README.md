@@ -82,7 +82,7 @@ Every incoming request follows this path:
 - **Config hot-reload** — edit `config.yaml` and the proxy picks up changes within seconds (polls every 2s); or send `kill -USR1 <pid>` for an instant reload
 - **Docker with live config** — mount `config/` from the host; edits apply without rebuild or restart
 - **Health check** — `GET /health` returns `{"status":"ok"}` for load balancers and monitors
-- **Incoming auth** — `auth.token` is required in production (the proxy refuses to boot without it) and optional in development
+- **Incoming auth** — `auth.token` is required in production (the proxy refuses to boot without it, or with a placeholder or shorter than 16-character token) and optional in development
 
 ## 🎯 Use Cases
 
@@ -106,7 +106,7 @@ bundle exec puma -C puma.rb
 
 Exposes `http://localhost:4567`.
 
-The example config ships with a placeholder `auth.token` so the proxy boots out of the box; replace it with a real secret (`openssl rand -hex 32`). Under `RACK_ENV=production` (the Puma default) the proxy refuses to start without an `auth.token`.
+The example config ships with a placeholder `auth.token` for local development; replace it with a real secret (`openssl rand -hex 32`). `puma.rb` defaults `RACK_ENV` to production, which refuses to start with a missing, placeholder, or shorter than 16-character `auth.token`; run `RACK_ENV=development bundle exec puma -C puma.rb` to boot with the placeholder (the compose default is development).
 
 ### Docker Compose
 
@@ -296,9 +296,9 @@ auth:
   metrics_token: "scrape-only-token"   # Optional separate token gating only /metrics
 ```
 
-`auth.token` is required in production — the proxy refuses to start without it — and optional in development. `/health` is always public so load balancers can probe it. `/v1/health/detail` requires authentication and returns detailed per-provider stats. `/metrics` is gated by `auth.metrics_token` when set; otherwise it falls back to `auth.token`, and is public only when neither is configured. Token comparison is constant-time.
+`auth.token` is required in production — the proxy refuses to start without it, or with a placeholder or shorter than 16-character token — and optional in development. With `auth.token` set, `/health` is public so load balancers can probe it; every other path requires a token (`/metrics` takes `auth.metrics_token` when one is set, otherwise `auth.token`). `/v1/health/detail` requires authentication and returns detailed per-provider stats. Token comparison is constant-time.
 
-When `auth.token` is not configured (development), the proxy only accepts requests whose raw `Host` header is `localhost`, a loopback IP literal, or listed under `server.allowed_hosts` (for Tailscale or custom DNS hostnames), and it rejects browser requests whose `Origin` hostname differs from `Host` (or is `null`). Non-browser clients send no `Origin` header and are unaffected. Under `RACK_ENV=production` with `auth.token` set, every path except `/health` requires the bearer token, so this guard does not apply.
+In unauthenticated mode (`auth.token` unset), the host/origin guard applies to every path including `/health`: the proxy only accepts requests whose raw `Host` header is `localhost`, `*.localhost`, an IP literal, or listed under `server.allowed_hosts` (for Tailscale or custom DNS hostnames). A browser `Origin` hostname must match the raw `Host` hostname (or the request is rejected with 403; `null` origins are rejected). Non-browser clients with an allowed `Host` and no `Origin` are accepted. Under `RACK_ENV=production` with `auth.token` set, every path except `/health` requires a token, so this guard does not apply.
 
 </details>
 
@@ -386,7 +386,7 @@ services:
 Editable fields:
 - `ports` — change left side to remap host port.
 - `volumes` — mount your `config/` and `data/` directories from host. The `data/` mount preserves provider scoring state (TTFT/TPS samples, active-provider selection) across container restarts.
-- `environment` — add any env vars from the table above (e.g. `PUMA_MAX_THREADS=32`). Set `RACK_ENV=production` for exposed deployments: the proxy then refuses to boot without an `auth.token`.
+- `environment` — add any env vars from the table above (e.g. `PUMA_MAX_THREADS=32`). Set `RACK_ENV=production` for exposed deployments: the proxy then refuses to boot without an `auth.token`, or with a placeholder or shorter than 16-character token.
 
 The image runs as a non-root user (UID 1000). Bind-mounted host directories must be writable by UID 1000, or set `user: "${UID}:${GID}"` in a `docker-compose.override.yml` to match the host UID.
 
