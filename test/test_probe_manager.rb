@@ -324,6 +324,26 @@ class ProbeProviderTest < Minitest::Test
     end
   end
 
+  def test_probe_provider_truncates_huge_error_body_in_log
+    stub_streaming(error: "HTTP 500: " + "x" * 10_000) do
+      ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
+    end
+
+    warn_line = @captured_logs.filter_map { |lvl, msg| msg if lvl == :warn }.find { |m| m.include?("[probe]") }
+    refute_nil warn_line
+    assert_operator warn_line.length, :<, HTTPSupport::LOG_ERROR_BODY_LIMIT + 200
+    assert_includes warn_line, "truncated"
+  end
+
+  def test_probe_provider_quota_detection_uses_full_error_body
+    stub_streaming(error: "HTTP 403: " + "x" * 5000 + " insufficient_quota") do
+      ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
+    end
+
+    assert_equal 1, @selector.pauses.size
+    assert_equal "quota_exhausted", @selector.pauses.first[:reason]
+  end
+
   def test_probe_provider_quota_error_pauses_provider
     stub_streaming(error: "HTTP 429: insufficient_quota") do
       result = ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)

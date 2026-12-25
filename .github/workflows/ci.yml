@@ -44,8 +44,15 @@ jobs:
       - name: Smoke test container
         run: |
           cp config/config.yaml.example config/config.yaml
-          # Matches the placeholder auth.token in config/config.yaml.example
-          AUTH_TOKEN="change-me-generate-a-random-token"
+          # Production refuses the shipped placeholder token, so prove that
+          # first, then write a real secret into the copied config.
+          if docker run --rm -e RACK_ENV=production \
+            -v "$PWD/config:/app/config" llm-proxy:ci > /dev/null 2>&1; then
+            echo "placeholder auth.token must be refused in production"
+            exit 1
+          fi
+          BEARER="$(openssl rand -hex 32)"
+          sed -i "s|change-me-generate-a-random-token|$BEARER|" config/config.yaml
           docker run --rm -d --name llm-proxy-ci \
             -e RACK_ENV=production \
             -v "$PWD/config:/app/config" \
@@ -62,6 +69,6 @@ jobs:
           curl -sf http://localhost:4567/health > /dev/null
           # Auth must be enforced: unauthenticated /v1/models is rejected
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:4567/v1/models)" = "401"
-          curl -sf -H "Authorization: Bearer $AUTH_TOKEN" http://localhost:4567/v1/models > /dev/null
-          curl -sf -H "Authorization: Bearer $AUTH_TOKEN" http://localhost:4567/metrics > /dev/null
+          curl -sf -H "Authorization: Bearer $BEARER" http://localhost:4567/v1/models > /dev/null
+          curl -sf -H "Authorization: Bearer $BEARER" http://localhost:4567/metrics > /dev/null
           docker stop llm-proxy-ci

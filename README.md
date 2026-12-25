@@ -62,7 +62,7 @@ Every incoming request follows this path:
 
 ### ⚡ Performance
 
-- **HTTP connection pool** — connections are pooled per (host, port) with 300s max-age and 60s max-idle eviction, eliminating TLS handshake overhead on subsequent requests
+- **HTTP connection pool** — connections are pooled per `scheme://host:port` with 300s max-age and 60s max-idle eviction, eliminating TLS handshake overhead on subsequent requests
 - **Boot-time pre-warm** — background connections opened to all providers at startup, so the first real request skips the TCP/TLS handshake
 - **Lock-free config reads** — config snapshot is swapped atomically; request-path accessors take no mutex
 - **Zero-overhead passthrough** — set `tracking.enabled: false` to skip all chunk parsing; raw bytes pass straight through with negligible CPU cost
@@ -74,7 +74,7 @@ Every incoming request follows this path:
 - **Periodic TPS logging** — rolling per-provider TPS summary every 5s (token-weighted aggregate, p50/p90)
 - **Prometheus `/metrics`** — request counts/durations, per-provider success/failure counters with a `reason` label, and a per-provider `upstream_ttft_seconds` histogram
 - **Structured JSON logs** — set `logging.format: json` to emit one JSON record per log line with `request_id` threaded through helper calls
-- **Request IDs** — every response carries an `X-Request-Id` header; include it when reporting an issue
+- **Request IDs** — responses produced by the request pipeline carry an `X-Request-Id` header; include it when reporting an issue
 - **Per-provider detail endpoint** — `GET /v1/health/detail` returns per-model provider stats including active provider, TTFT/TPS metrics, quota pause state, and circuit breaker status
 
 ### 🔧 Operations
@@ -225,7 +225,7 @@ Retry behaviour:
 7. Timeouts count as failures and trigger retry/backoff.
 8. Quota responses (429, 402, and 403 with quota body patterns) immediately pause the provider and fall through to the next one — no retry on the same provider. The provider is skipped until its stated reset time expires.
 9. 600s overall request deadline across all rounds. Backoff sleeps — including an upstream `Retry-After` — are bounded by the deadline: a retry that would start after the deadline is skipped instead of holding the request open.
-10. Provider-side credential failures (401/403) are reported to the client as `502` with the failure summary, never as `401`/`403` — those would make the caller think its own proxy token was rejected.
+10. Provider-side credential failures (401/403) are reported to the client as `502` with the failure summary, never as `401`/`403` — those would make the caller think its own proxy token was rejected. Streaming requests have already committed HTTP 200 SSE headers, so they receive the same failure summary as an in-band error event.
 
 </details>
 
@@ -283,7 +283,7 @@ performance:
   config_poll_interval: 2     # seconds between config.yaml change checks (set 0 to disable hot-reload)
 ```
 
-`ConfigValidator` rejects out-of-range values for `retries.max_attempts`, `retries.backoff_base`, `retries.max_rounds`, `performance.probe_interval`, `performance.probe_max_per_minute`, `performance.sample_window`, `metrics.tps_log.{interval,activity_window,eval_window,min_tokens}`, `limits.max_request_body`, `timeouts.{open,read,write,ttft}`, and per-model `ttft_timeout` at boot/reload, so a fat-fingered config can't silently DoS the proxy.
+`ConfigValidator` rejects out-of-range values for `retries.max_attempts`, `retries.backoff_base`, `retries.max_rounds`, `performance.probe_interval`, `performance.probe_max_per_minute`, `performance.quota_pause_default_seconds`, `performance.sample_window`, `metrics.tps_log.{interval,activity_window,eval_window,min_tokens}`, `limits.max_request_body`, `timeouts.{open,read,write,ttft}`, `server.allowed_hosts`, and per-model `ttft_timeout` at boot/reload, so a fat-fingered config can't silently DoS the proxy.
 
 </details>
 

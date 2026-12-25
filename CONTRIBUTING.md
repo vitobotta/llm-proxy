@@ -38,7 +38,7 @@ docker compose up -d --build
 | `lib/request_handler.rb` | Sinatra helper: `with_auto_select`, `try_stream`, `try_single_request`, deadline enforcement |
 | `lib/request_helpers.rb` | Sinatra helpers: `parse_request`, `json_error`, bearer-token auth, development origin guard |
 | `lib/key_rotator.rb` | Per-provider multi-API-key rotation and per-key rate-limit pause |
-| `lib/routes/*.rb` | Sinatra route modules: `completions`, `responses`, `models`, `health`, `admin` |
+| `lib/routes/*.rb` | Sinatra route modules: `completions` (chat, completions, responses, embeddings) and `admin` (health, health detail, metrics, models) |
 | `lib/config_validator.rb` | Config validation (errors abort on boot, return errors on reload) |
 | `lib/config_store.rb` | Thread-safe mutable config store — replaces frozen constants, supports hot-reload |
 | `lib/config_watcher.rb` | Polls config content hash + SIGUSR1 handler, triggers `ConfigStore.reload!` |
@@ -55,20 +55,20 @@ docker compose up -d --build
 ### Core components
 
 - `proxy.rb` — Sinatra app handling routing, retry logic, streaming, chunk parsing, metrics tracking.
-- `provider_selector.rb` — per-model scorer. Maintains rolling samples (TTFT + TPS), prunes older than `sample_window` (default 180s). When `probing_enabled` is true: after every `probe_interval` requests, sends a test prompt to non-active providers, scores all, switches if a better provider exceeds current by hysteresis (`10%`). Writes `primary: true` back to `config.yaml` (preserving the file's permissions).
+- `provider_selector.rb` — per-model scorer. Maintains rolling samples (TTFT + TPS), prunes older than `sample_window` (default 180s). When `probing_enabled` is true: after every `probe_interval` requests, sends a test prompt to non-active providers, scores all, switches if a better provider exceeds current by hysteresis (`10%`). At graceful shutdown the active provider is written back to `config.yaml` as `primary: true` (preserving the file's permissions); nothing is written at switch time.
 - `ChunkResult` struct — fast string-match parsing of SSE chunks. No `JSON.parse` except for `usage` blocks. When tracking is off, parsing is skipped entirely.
 
 ### Request lifecycle
 
 - **Non-streaming is the default** — `stream: true` must be explicit in the request body. Omitted or false `stream` values return one complete JSON response.
-- **Provider auto-selection** happens per-request via `ProviderSelector#ordered_providers`. Active provider is first; others sorted by score. Circuit-broken and quota-paused providers are skipped.
+- **Provider auto-selection** happens per-request via `ProviderSelector#ordered_providers`. Active provider is first; others follow config order when `auto_switch` is false (the default) or are sorted by score when `auto_switch` is true. Circuit-broken and quota-paused providers are skipped.
 - **Circuit breaker** — 3 consecutive failures opens a provider's circuit for 60s. Success resets it. Client disconnects and client-shape 4xx do not count.
 - **Quota pause** — 429, 402, and quota-pattern 403 pause the provider until its stated reset time (or `quota_pause_default_seconds`) and fall through to the next provider.
-- **`ProviderSelector` mutates `config.yaml`** — when auto-switch fires, it writes `primary: true` back to the file. This is by design, not a side effect to "fix".
+- **`ProviderSelector` mutates `config.yaml`** — at graceful shutdown the active provider is persisted as `primary: true`; nothing is written at switch time. This is by design, not a side effect to "fix".
 - **Pre-warm** runs at boot: `HTTPSupport.prewarm_connections!` opens and keeps HTTP connections alive.
 - **Graceful shutdown** registered via `HTTPSupport.setup_graceful_shutdown!` — cleans connection pools on SIGINT/SIGTERM, stops background threads and saves selector state.
-- **Origin guard** — in unauthenticated development mode, cross-origin browser requests are rejected (403) so a local proxy can't be driven by arbitrary web pages.
-- **State restore precedence** — saved selector state is overlaid after realigning with config, so a persisted `active_provider` wins over the config's `primary` flag.
+- **Origin guard** — in unauthenticated development mode, requests whose raw `Host` is not `localhost`, a loopback IP, or in `server.allowed_hosts` are rejected (403), and browser `Origin` headers must match that host; cross-origin browser requests are rejected (403) so a local proxy can't be driven by arbitrary web pages or DNS rebinding.
+- **State restore precedence** — saved selector state is overlaid after realigning with config only when the config's `primary` flag still matches the saved `config_primary`; an operator edit made while stopped wins, while an unchanged config recovers the saved `active_provider` after a crash.
 
 ### Chunk parsing
 
@@ -142,7 +142,7 @@ CI (`.github/workflows/ci.yml`) runs standardrb, the full test suite, and a Dock
 docker compose up -d --build
 sleep 3
 # Verify health endpoint
-curl -s http://localhost:9234/health | python3 -m json.tool
+curl -sf http://localhost:9234/health | python3 -m json.tool
 # Verify models endpoint (replace <auth-token> with auth.token from config/config.yaml)
-curl -s -H "Authorization: Bearer <auth-token>" http://localhost:9234/v1/models | python3 -m json.tool
+curl -sf -H "Authorization: Bearer <auth-token>" http://localhost:9234/v1/models | python3 -m json.tool
 ```

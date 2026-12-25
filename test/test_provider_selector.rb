@@ -692,6 +692,40 @@ class TestProviderSelector < Minitest::Test
     end
   end
 
+  def test_persist_active_provider_falls_back_to_0600_when_stat_fails
+    require_relative "../lib/config_store"
+    mock_path = File.join(__dir__, "tmp_stat_fail_config_#{Process.pid}.yaml")
+    old_method = ProviderSelector.method(:config_path)
+    orig_stat = File.method(:stat)
+    begin
+      cfg = MOCK_CONFIG.merge(
+        "models" => [{
+          "name" => "test-model",
+          "providers" => [
+            {"provider" => "prov_a", "model" => "model-a", "primary" => true},
+            {"provider" => "prov_b", "model" => "model-b"}
+          ]
+        }]
+      )
+      File.write(mock_path, YAML.dump(cfg))
+      File.chmod(0o644, mock_path)
+      ProviderSelector.define_singleton_method(:config_path) { mock_path }
+      File.define_singleton_method(:stat) do |path|
+        raise Errno::ENOENT, path if path == mock_path
+        orig_stat.call(path)
+      end
+
+      ProviderSelector.persist_active_provider("test-model", 1, logger: NullLogger.new)
+    ensure
+      File.define_singleton_method(:stat, orig_stat)
+      ProviderSelector.define_singleton_method(:config_path, old_method)
+    end
+
+    assert_equal 0o600, File.stat(mock_path).mode & 0o777, "stat failure must fall back to 0600, not the umask"
+  ensure
+    File.delete(mock_path) if mock_path && File.exist?(mock_path)
+  end
+
   def test_persist_active_provider_removes_temp_file_when_rename_fails
     require_relative "../lib/config_store"
     mock_path = File.join(__dir__, "tmp_rename_fail_config_#{Process.pid}.yaml")

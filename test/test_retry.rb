@@ -189,4 +189,56 @@ class TestRetryLogic < Minitest::Test
     assert_in_delta Time.now.to_f + 3600, result[:quota_pause_until], 10
     assert_empty app.slept, "must not sleep past the request deadline"
   end
+
+  def test_ttft_timeout_branch_respects_deadline
+    app = MockApp.new(max_attempts: 3, backoff_base: 1)
+    calls = 0
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 0.001) do
+      calls += 1
+      raise HTTPSupport::TTFTTimeoutError, "no first token"
+    end
+
+    assert_equal 1, calls
+    assert_empty app.slept
+    assert_match(/TTFT timeout after 1 attempt/, result[:error])
+  end
+
+  def test_timeout_branch_respects_deadline
+    app = MockApp.new(max_attempts: 3, backoff_base: 1)
+    calls = 0
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 0.001) do
+      calls += 1
+      raise Net::ReadTimeout
+    end
+
+    assert_equal 1, calls
+    assert_empty app.slept
+    assert_match(/Timeout after 1 attempt/, result[:error])
+  end
+
+  def test_generic_error_branch_respects_deadline
+    app = MockApp.new(max_attempts: 3, backoff_base: 1)
+    calls = 0
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 0.001) do
+      calls += 1
+      raise "boom"
+    end
+
+    assert_equal 1, calls
+    assert_empty app.slept
+    assert_match(/Error after 1 attempt/, result[:error])
+  end
+
+  def test_eof_branch_respects_deadline_after_two_free_retries
+    app = MockApp.new(max_attempts: 3, backoff_base: 1)
+    calls = 0
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 0.001) do
+      calls += 1
+      raise EOFError
+    end
+
+    assert_equal 3, calls, "two EOF retries do not count against attempts"
+    assert_empty app.slept
+    assert_match(/Connection reset after 1 attempt/, result[:error])
+  end
 end

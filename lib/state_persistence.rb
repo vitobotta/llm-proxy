@@ -54,9 +54,10 @@ module StatePersistence
 
     # Align selectors with the current config first (refreshes @model_config
     # for auto_switch and applies the config's primary), then overlay the
-    # persisted state. Restored state must win: a saved active_provider
-    # selection is more recent than the config's `primary` flag, and
-    # realigning afterwards would silently discard it on every boot.
+    # persisted state. restore_state! only applies a saved selection while the
+    # config's primary flag still matches the saved config_primary, so an
+    # operator edit made while stopped wins while an unchanged config still
+    # recovers the saved selection after an ungraceful shutdown.
     models_config.each do |model_name, model_config|
       selectors[model_name]&.realign_active_index!(model_config)
     end

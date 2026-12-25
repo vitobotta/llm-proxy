@@ -301,6 +301,68 @@ class TestHTTPSupport < Minitest::Test
     assert_includes warn_line, "truncated"
   end
 
+  def test_handle_upstream_error_quota_pause_survives_json_logger_cjk_body
+    logs = []
+    logger = Object.new
+    %i[info warn error debug].each do |m|
+      logger.define_singleton_method(m) { |msg| logs << {message: msg}.to_json }
+    end
+    app = Class.new do
+      include HTTPSupport
+
+      define_method(:settings) { Struct.new(:logger).new(logger) }
+    end.new
+    body = ('{"error":{"message":"' + "\u9650" * 3000 + '"}}').b
+    response = MockErrorResponse.new(code: 429, body: body, headers: {"Retry-After" => "120"})
+
+    err = assert_raises(HTTPSupport::QuotaExhaustedError) do
+      app.handle_upstream_error(response, "[test]")
+    end
+
+    assert_equal 429, err.status
+    assert_equal "rate_limited", err.reason
+    assert_operator logs.size, :>=, 1
+    logs.each { |line| JSON.parse(line) } # every log line must be valid JSON
+  end
+
+  def test_handle_upstream_error_quota_detection_uses_full_body
+    logger = NullLogger.new
+    app = Class.new do
+      include HTTPSupport
+
+      define_method(:settings) { Struct.new(:logger).new(logger) }
+    end.new
+    response = MockErrorResponse.new(code: 403, body: "x" * 5000 + " insufficient_quota")
+
+    err = assert_raises(HTTPSupport::QuotaExhaustedError) do
+      app.handle_upstream_error(response, "[test]")
+    end
+
+    assert_equal 403, err.status
+    assert_equal "quota_exhausted", err.reason
+  end
+
+  def test_graceful_shutdown_trap_is_trap_safe
+    require "open3"
+    require "rbconfig"
+    script = <<~RUBY
+      require "logger"
+      require "./lib/http_support"
+      HTTPSupport.setup_graceful_shutdown!(Logger.new($stdout), {})
+      Process.kill("TERM", Process.pid)
+      Process.kill("TERM", Process.pid)
+      sleep 2
+    RUBY
+    stdout, stderr, status = Open3.capture3(
+      RbConfig.ruby, "-I.", "-e", script,
+      chdir: File.expand_path("..", __dir__)
+    )
+
+    assert_equal 0, status.exitstatus, "stderr: #{stderr}"
+    assert_equal 1, stdout.scan("Shutting down gracefully...").size, stdout
+    refute_match(/trap context|ThreadError/, stderr)
+  end
+
   def test_build_upstream_request_merges_provider_headers
     provider_config = {
       "provider" => "openrouter",

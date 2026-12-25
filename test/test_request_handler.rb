@@ -1034,6 +1034,28 @@ class TTFTTimeoutTest < Minitest::Test
     attr_accessor :response
   end
 
+  class RetryAfterErrorResponse
+    attr_reader :code, :body
+
+    def initialize(code: "503", body: "busy", retry_after: "3600")
+      @code = code
+      @body = body
+      @retry_after = retry_after
+    end
+
+    def read_body
+      yield @body
+    end
+
+    def [](key)
+      (key.downcase == "retry-after") ? @retry_after : nil
+    end
+
+    def is_a?(_klass)
+      false
+    end
+  end
+
   class TTFTPingResponse < Net::HTTPSuccess
     def initialize
       super("1.1", "200", "OK")
@@ -1290,6 +1312,41 @@ class TTFTTimeoutTest < Minitest::Test
 
     refute result[:success], "should fail — proactive timer must fire when no data arrives"
     assert result[:error].include?("TTFT"), "error should mention TTFT: #{result[:error]}"
+  end
+
+  def test_try_single_request_retry_after_beyond_deadline_does_not_sleep
+    slept = []
+    @app.define_singleton_method(:sleep) { |d| slept << d }
+    mock_http!(RetryAfterErrorResponse.new)
+
+    result = @app.try_single_request(
+      {"base_url" => "https://upstream.example.com/v1", "api_key" => "k"},
+      "/chat/completions", {}, "m", {},
+      log_prefix: "[test]", deadline_remaining: 5
+    )
+
+    refute result[:success]
+    assert_equal "retry_after", result[:quota_pause_reason]
+    assert result[:quota_pause_until]
+    assert_empty slept, "Retry-After beyond deadline must not sleep"
+  end
+
+  def test_try_stream_retry_after_beyond_deadline_does_not_sleep
+    slept = []
+    @app.define_singleton_method(:sleep) { |d| slept << d }
+    mock_http!(RetryAfterErrorResponse.new)
+    out = []
+
+    result = @app.try_stream(
+      {"base_url" => "https://upstream.example.com/v1", "api_key" => "k"},
+      "/chat/completions", {}, "m", {},
+      out: out, log_prefix: "[test]", deadline_remaining: 5
+    )
+
+    refute result[:success]
+    assert_equal "retry_after", result[:quota_pause_reason]
+    assert result[:quota_pause_until]
+    assert_empty slept, "Retry-After beyond deadline must not sleep"
   end
 
   def test_try_stream_per_model_ttft_override_widens_gate

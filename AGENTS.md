@@ -36,9 +36,9 @@ CI (`.github/workflows/ci.yml`) runs on PRs to `main` and pushes to `main`/`refa
 docker compose up -d --build
 sleep 3
 # Verify health endpoint
-curl -s http://localhost:9234/health | python3 -m json.tool
-# Verify models endpoint
-curl -s http://localhost:9234/v1/models | python3 -m json.tool
+curl -sf http://localhost:9234/health | python3 -m json.tool
+# Verify models endpoint (replace <auth-token> with auth.token from config/config.yaml)
+curl -sf -H "Authorization: Bearer <auth-token>" http://localhost:9234/v1/models | python3 -m json.tool
 ```
 
 ## Key files
@@ -57,7 +57,7 @@ curl -s http://localhost:9234/v1/models | python3 -m json.tool
 | `lib/config_watcher.rb` | Polls config content hash + SIGUSR1 handler, triggers `ConfigStore.reload!` |
 | `lib/probe_manager.rb` | Background probe logic |
 | `lib/metrics.rb` | Lightweight Prometheus-compatible counters/histograms |
-| `lib/routes/*.rb` | Sinatra route modules: `completions` (chat + streaming), `responses`, `models`, `health`, `admin` |
+| `lib/routes/*.rb` | Sinatra route modules: `completions` (chat, completions, responses, embeddings) and `admin` (health, health detail, metrics, models) |
 | `lib/tps_reporter.rb` | Periodic per-model TPS reports over active providers |
 | `lib/state_persistence.rb` | Atomic persistence of selector state to `data/provider_state.json` |
 | `config/config.yaml.example` | Template config — reference for all valid keys |
@@ -109,7 +109,7 @@ curl -s http://localhost:9234/v1/models | python3 -m json.tool
 - **Background probing** uses a fixed `PROBE_BODY` ("Write a brief paragraph about the weather", max_tokens: 100) and skips providers already being probed or that are quota-paused or circuit-broken.
 - **Incoming auth** optional via `auth.token` in config — clients must send `Authorization: Bearer <token>`.
 - **`accumulated` string** is nil'd after usage data found OR after exceeding 512KB — always nil-check before use.
-- **`quota_pause_default_seconds`** (default 60s) — used when a quota error doesn't include a `Retry-After`, `x-ratelimit-reset-*`, or body reset time. Configurable via `quota_pause_default_seconds` in the top-level config.
+- **`quota_pause_default_seconds`** (default 60s) — used when a quota error doesn't include a `Retry-After`, `x-ratelimit-reset-*`, or body reset time. Configurable via `performance.quota_pause_default_seconds`.
 - **Probe quota detection** — `probe_provider` parses error strings from `Streaming.stream_response` and registers quota pauses via `HTTPSupport.quota_exhausted?` and `HTTPSupport.extract_reset_time_from_error`. These are string-based alternatives to the response-object methods used in the main request path.
 - **`probing_enabled: false` disables auto_switch** — per-model `auto_switch` is forced false when `probing_enabled` is false, matching the global behaviour.
 - **Probes always hit `chat/completions`** — `with_auto_select` hardcodes `"chat/completions"` as the probe path regardless of request format. A provider that serves only `/responses` cannot be probed/auto-switched by measurement; its probes fail and the circuit breaker applies. No code handles this.
