@@ -229,10 +229,10 @@ class TestHTTPSupport < Minitest::Test
       "headers" => nil
     }
     _uri, request = HTTPSupport.build_upstream_request(
-      provider_config, "embeddings", {"input" => "hello"}, "text-embedding-3-small", nil, stream: nil
+      provider_config, "embeddings", {"input" => "hello", "stream" => true}, "text-embedding-3-small", nil, stream: nil
     )
     body = JSON.parse(request.body)
-    refute body.key?("stream"), "embeddings bodies must not carry a stream field"
+    refute body.key?("stream"), "embeddings bodies must not carry a stream field, even a client-supplied one"
     refute body.key?("stream_options")
   end
 
@@ -264,6 +264,40 @@ class TestHTTPSupport < Minitest::Test
     warn_line = logs.find { |l| l.include?("Failed:") }
     refute_nil warn_line
     assert_operator warn_line.length, :<, HTTPSupport::LOG_ERROR_BODY_LIMIT + 200
+    assert_includes warn_line, "truncated"
+  end
+
+  def test_loggable_error_body_scrubs_invalid_utf8_and_bounds_bytes
+    raw = "\xFF\xFE".b * 5000
+    logged = HTTPSupport.loggable_error_body(raw)
+    assert logged.valid_encoding?
+    assert_includes logged, "truncated"
+    assert_operator logged.bytesize, :<, HTTPSupport::LOG_ERROR_BODY_LIMIT + 100
+    JSON.generate({m: logged}) # must not raise GeneratorError
+
+    small = "\xFF".b
+    scrubbed = HTTPSupport.loggable_error_body(small)
+    assert scrubbed.valid_encoding?
+    assert_equal "?", scrubbed
+  end
+
+  def test_handle_upstream_error_logs_utf8_safe_body
+    logs = []
+    logger = Object.new
+    %i[info warn error debug].each { |m| logger.define_singleton_method(m) { |msg| logs << msg } }
+    app = Class.new do
+      include HTTPSupport
+
+      define_method(:settings) { Struct.new(:logger).new(logger) }
+    end.new
+    response = MockErrorResponse.new(code: 400, body: "\xFF".b * 10_000)
+
+    result = app.handle_upstream_error(response, "[test]")
+
+    assert_equal "Upstream returned HTTP 400", result[:error]
+    warn_line = logs.find { |l| l.include?("Failed:") }
+    refute_nil warn_line
+    assert warn_line.valid_encoding?
     assert_includes warn_line, "truncated"
   end
 

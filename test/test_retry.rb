@@ -154,4 +154,39 @@ class TestRetryLogic < Minitest::Test
     refute result[:success]
     assert_empty app.slept, "request deadline must bound Retry-After sleeps"
   end
+
+  def test_timeout_retry_skipped_by_deadline_logs_prefix_and_reports_one_attempt
+    captured = []
+    logger = Object.new
+    logger.define_singleton_method(:info) { |m| }
+    logger.define_singleton_method(:warn) { |m| captured << m }
+    logger.define_singleton_method(:error) { |m| captured << m }
+    logger.define_singleton_method(:debug) { |m| }
+    app = MockApp.new(max_attempts: 3, backoff_base: 60)
+    app.define_singleton_method(:settings) do
+      Struct.new(:max_attempts, :backoff_base, :logger).new(3, 60, logger)
+    end
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 1) do
+      raise Net::ReadTimeout
+    end
+
+    refute result[:success]
+    assert_match(/Timeout after 1 attempt\b/, result[:error])
+    assert(captured.any? { |m| m.start_with?("[t] Skipping retry:") && m.include?("remaining deadline") },
+      captured.inspect)
+    assert_empty app.slept
+  end
+
+  def test_retry_after_beyond_deadline_returns_provider_pause
+    app = MockApp.new(max_attempts: 3)
+    error = HTTPSupport::RetryableError.new("rate limited", retry_after: 3600)
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 5) do
+      raise error
+    end
+
+    refute result[:success]
+    assert_equal "retry_after", result[:quota_pause_reason]
+    assert_in_delta Time.now.to_f + 3600, result[:quota_pause_until], 10
+    assert_empty app.slept, "must not sleep past the request deadline"
+  end
 end

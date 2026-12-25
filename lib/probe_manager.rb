@@ -151,7 +151,9 @@ module ProbeManager
           end
         end
 
-        logger.warn("[probe] #{pname}: #{error_str}")
+        # Keep the full error_str for the quota checks above; only the logged
+        # line is truncated/scrubbed so a huge upstream page can't flood logs.
+        logger.warn("[probe] #{pname}: #{HTTPSupport.loggable_error_body(error_str)}")
         return {ttft: Float::INFINITY, tps: nil}
       end
 

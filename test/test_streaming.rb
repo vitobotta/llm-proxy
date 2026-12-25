@@ -657,6 +657,76 @@ class TestStreaming < Minitest::Test
     assert tracker.first_token, "first_token should be set"
   end
 
+  def test_consume_stream_ttft_timeout_with_real_net_http
+    require "socket"
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.addr[1]
+    server_thread = Thread.new do
+      sock = server.accept
+      while (line = sock.gets)
+        break if line == "\r\n"
+      end
+      sock.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+      sock.flush
+      sleep 5
+    rescue IOError, Errno::EPIPE, Errno::ECONNRESET
+      nil
+    ensure
+      begin
+        sock&.close
+      rescue IOError
+        nil
+      end
+    end
+    http = Net::HTTP.new("127.0.0.1", port)
+    http.open_timeout = 2
+    http.read_timeout = 5
+    tracker = Streaming::TimerTracker.new
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    http.start
+    begin
+      raised = nil
+      begin
+        http.request(Net::HTTP::Get.new("/stream")) do |response|
+          Streaming.consume_stream(response, tracker: tracker,
+            ttft_timeout: 0.2, request_start: started, http: http)
+        end
+      rescue HTTPSupport::TTFTTimeoutError => e
+        raised = e
+      end
+      assert_kind_of HTTPSupport::TTFTTimeoutError, raised
+    ensure
+      begin
+        http.finish if http.started?
+      rescue IOError
+        nil
+      end
+      begin
+        server.close
+      rescue IOError
+        nil
+      end
+      server_thread.kill
+      server_thread.join(1)
+    end
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    assert_operator elapsed, :<, 1.5, "TTFT timer must abort the blocked read promptly (took #{elapsed.round(2)}s)"
+  end
+
+  def test_consume_stream_does_not_mask_eof_after_first_token
+    http = FinishOnlyHTTP.new
+    response = SlowChunkThenEofResponse.new(http)
+    tracker = Streaming::TimerTracker.new
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    assert_raises(EOFError) do
+      Streaming.consume_stream(response, tracker: tracker,
+        ttft_timeout: 0.05, request_start: started, http: http)
+    end
+    assert http.finished, "timer must have fired through finish before the chunk arrived"
+    assert tracker.first_token, "chunk must have been processed before the EOF"
+  end
+
   def test_parse_chunk_detects_responses_output_text_delta
     chunk = 'data: {"type":"response.output_text.delta","delta":"Hello"}' + "\n\n"
     cr = Streaming.parse_chunk(chunk)
@@ -835,7 +905,7 @@ class SimpleMockHTTP
     @closed = false
   end
 
-  def close
+  def finish
     @closed = true
   end
 
@@ -855,6 +925,30 @@ class MockBlockingResponse
       break if @http.closed?
     end
     raise IOError, "closed stream"
+  end
+end
+
+class FinishOnlyHTTP
+  attr_reader :finished
+
+  def initialize
+    @finished = false
+  end
+
+  def finish
+    @finished = true
+  end
+end
+
+class SlowChunkThenEofResponse
+  def initialize(http)
+    @http = http
+  end
+
+  def read_body
+    sleep 0.01 until @http.finished
+    yield "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+    raise EOFError, "end of file reached"
   end
 end
 

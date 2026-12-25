@@ -79,7 +79,7 @@ module HTTPSupport
   # Content-Length is recomputed by the server for the body we return.
   NON_FORWARDABLE_RESPONSE_HEADERS = %w[
     content-length transfer-encoding connection keep-alive upgrade trailer te
-    proxy-authenticate proxy-authorization set-cookie
+    proxy-authenticate proxy-authorization set-cookie x-request-id
   ].freeze
   JITTER_FACTOR = 0.5
 
@@ -163,6 +163,20 @@ module HTTPSupport
       truncated ? body + "... (truncated)" : body
     rescue => e
       "[failed to read upstream body: #{e.class}: #{e.message}]"
+    end
+  end
+
+  # Returns a UTF-8-safe, bounded copy of an upstream error body for logging.
+  # Net::HTTP chunks arrive as binary strings; with logging.format: json the
+  # formatter calls to_json, which raises GeneratorError on invalid UTF-8.
+  # Force UTF-8, slice on a byte boundary, then scrub any split sequence.
+  def self.loggable_error_body(body)
+    raw = body.to_s
+    if raw.bytesize > LOG_ERROR_BODY_LIMIT
+      head = raw.byteslice(0, LOG_ERROR_BODY_LIMIT).to_s.dup.force_encoding(Encoding::UTF_8).scrub("?")
+      "#{head}... (truncated, #{raw.bytesize} bytes)"
+    else
+      raw.dup.force_encoding(Encoding::UTF_8).scrub("?")
     end
   end
 
@@ -390,7 +404,13 @@ module HTTPSupport
 
     request_body = body.dup
     request_body["model"] = body_model if body_model
-    request_body["stream"] = stream unless stream.nil?
+    if stream.nil?
+      # Drop a client-supplied stream field too: embeddings endpoints reject
+      # unknown fields on some providers.
+      request_body.delete("stream")
+    else
+      request_body["stream"] = stream
+    end
     unless responses_api
       request_body["stream_options"] = {"include_usage" => true} if stream
       request_body["perf_metrics_in_response"] = true if stream && provider_config["provider"] == "fireworks"
@@ -580,10 +600,16 @@ module HTTPSupport
   # Retries only while the request deadline allows it: sleeping past the
   # deadline (for example honoring an upstream Retry-After of hours) would pin
   # a Puma thread for nothing.
-  def maybe_retry(attempts, retry_after: nil, deadline: nil)
+  def maybe_retry(attempts, retry_after: nil, deadline: nil, log_prefix: nil)
     return false unless attempts < settings.max_attempts
     delay = (retry_after && retry_after > 0) ? [retry_after, MAX_RETRY_AFTER].min : backoff_delay(attempts - 1)
-    return false if deadline_exceeded?(deadline, delay)
+    if deadline_exceeded?(deadline, delay)
+      if log_prefix
+        remaining = deadline ? (deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)).round(2) : nil
+        settings.logger.warn("#{log_prefix} Skipping retry: wait #{delay.round(2)}s exceeds remaining deadline #{remaining}s")
+      end
+      return false
+    end
     sleep(delay)
     true
   end
@@ -594,9 +620,11 @@ module HTTPSupport
     remaining <= 0 || delay >= remaining
   end
 
-  def retry_or_fail(log_prefix, error_label:, detail: nil)
-    settings.logger.error("#{log_prefix} All #{settings.max_attempts} attempts failed")
-    result = {success: false, error: "#{error_label} after #{settings.max_attempts} attempts"}
+  def retry_or_fail(log_prefix, error_label:, detail: nil, attempts: nil)
+    count = attempts || settings.max_attempts
+    noun = (count == 1) ? "attempt" : "attempts"
+    settings.logger.error("#{log_prefix} All #{count} #{noun} failed")
+    result = {success: false, error: "#{error_label} after #{count} #{noun}"}
     result[:detail] = detail if detail
     result
   end
@@ -648,7 +676,15 @@ module HTTPSupport
         settings.logger.warn("#{log_prefix} Quota exhausted (#{e.reason}), pausing provider until #{Time.at(resume).utc.iso8601}")
         return {success: false, error: e.message, status: e.status, quota_pause_until: resume, quota_pause_reason: e.reason}
       rescue RetryableError => e
-        return retry_or_fail(log_prefix, error_label: "Failed", detail: e.message) unless maybe_retry(attempts, retry_after: e.retry_after, deadline: deadline)
+        if e.retry_after && e.retry_after > 0
+          wait = [e.retry_after, MAX_RETRY_AFTER].min
+          if attempts < settings.max_attempts && deadline_exceeded?(deadline, wait)
+            pause_until = Time.now.to_f + wait
+            settings.logger.warn("#{log_prefix} Retry-After #{wait.round(1)}s exceeds remaining deadline; pausing provider until #{Time.at(pause_until).utc.iso8601}")
+            return {success: false, error: "Rate limited: retry after #{wait.round}s", status: 503, quota_pause_until: pause_until, quota_pause_reason: "retry_after"}
+          end
+        end
+        return retry_or_fail(log_prefix, error_label: "Failed", detail: e.message, attempts: attempts) unless maybe_retry(attempts, retry_after: e.retry_after, deadline: deadline, log_prefix: log_prefix)
       rescue ClientDisconnected
         settings.logger.info("#{log_prefix} Client disconnected")
         return {success: false, error: "Client disconnected"}
@@ -657,7 +693,7 @@ module HTTPSupport
         return {success: false, error: "Upstream disconnect after partial stream"}
       rescue TTFTTimeoutError => e
         settings.logger.warn("#{log_prefix} TTFT timeout: #{e.message}")
-        return retry_or_fail(log_prefix, error_label: "TTFT timeout", detail: e.message) unless maybe_retry(attempts, deadline: deadline)
+        return retry_or_fail(log_prefix, error_label: "TTFT timeout", detail: e.message, attempts: attempts) unless maybe_retry(attempts, deadline: deadline, log_prefix: log_prefix)
       rescue EOFError
         eof_retries += 1
         if eof_retries <= MAX_EOF_RETRIES
@@ -666,13 +702,13 @@ module HTTPSupport
           next
         end
         settings.logger.warn("#{log_prefix} EOF persisted after #{eof_retries} retries, counting as attempt failure")
-        return retry_or_fail(log_prefix, error_label: "Connection reset") unless maybe_retry(attempts, deadline: deadline)
+        return retry_or_fail(log_prefix, error_label: "Connection reset", attempts: attempts) unless maybe_retry(attempts, deadline: deadline, log_prefix: log_prefix)
       rescue *TIMEOUT_EXCEPTIONS => e
         settings.logger.warn("#{log_prefix} Timeout: #{e.message}")
-        return retry_or_fail(log_prefix, error_label: "Timeout") unless maybe_retry(attempts, deadline: deadline)
+        return retry_or_fail(log_prefix, error_label: "Timeout", attempts: attempts) unless maybe_retry(attempts, deadline: deadline, log_prefix: log_prefix)
       rescue => e
         settings.logger.warn("#{log_prefix} Error: #{e.message}")
-        return retry_or_fail(log_prefix, error_label: "Error", detail: e.message) unless maybe_retry(attempts, deadline: deadline)
+        return retry_or_fail(log_prefix, error_label: "Error", detail: e.message, attempts: attempts) unless maybe_retry(attempts, deadline: deadline, log_prefix: log_prefix)
       end
     end
   end
@@ -680,11 +716,7 @@ module HTTPSupport
   def handle_upstream_error(response, log_prefix)
     code = response.code.to_i
     error_body = HTTPSupport.read_capped_error_body(response)
-    logged_body = if error_body.length > LOG_ERROR_BODY_LIMIT
-      "#{error_body[0, LOG_ERROR_BODY_LIMIT]}... (truncated, #{error_body.length} chars)"
-    else
-      error_body
-    end
+    logged_body = HTTPSupport.loggable_error_body(error_body)
     error_msg = "HTTP #{code}: #{logged_body}"
     settings.logger.warn("#{log_prefix} Failed: #{error_msg}")
 
@@ -708,8 +740,8 @@ module HTTPSupport
       raise RetryableError.new(error_msg, retry_after: (ra > 0) ? ra : nil)
     end
 
-    # Return a sanitized message to the client; the full upstream body is
-    # logged above for operator debugging but not exposed to callers.
+    # Return a sanitized message to the client; the upstream body is logged
+    # above (truncated) for operator debugging but not exposed to callers.
     {success: false, error: "Upstream returned HTTP #{code}", status: code}
   end
 end

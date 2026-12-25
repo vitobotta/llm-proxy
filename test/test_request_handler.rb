@@ -255,6 +255,36 @@ class WithAutoSelectTest < Minitest::Test
     })
   end
 
+  def test_with_auto_select_skips_inter_round_backoff_past_deadline
+    @selector._providers = [
+      {"provider" => "openai", "model" => "gpt-4", "base_url" => "https://api.openai.com/v1", "api_key" => "k"},
+      {"provider" => "anthropic", "model" => "claude", "base_url" => "https://api.anthropic.com/v1", "api_key" => "k"}
+    ]
+    slept = []
+    @app.define_singleton_method(:sleep) { |d| slept << d }
+    @app.define_singleton_method(:settings) do
+      logger = Object.new
+      logger.define_singleton_method(:info) { |m| }
+      logger.define_singleton_method(:warn) { |m| }
+      logger.define_singleton_method(:error) { |m| }
+      logger.define_singleton_method(:debug) { |m| }
+      Struct.new(:logger, :max_attempts, :backoff_base, :max_rounds).new(logger, 1, 10_000, 2)
+    end
+    calls = 0
+    result = @app.with_auto_select(
+      model: @model_entry, model_name: "test-model", path: "/chat/completions", body: {}, headers: {}
+    ) do |_provider, _path, _body, _p_model, _headers, _log_prefix, _remaining|
+      calls += 1
+      {success: false, error: "boom", status: 500}
+    end
+
+    assert_equal 2, calls, "round 2 must not run when backoff would exceed the request deadline"
+    assert_empty slept, "must not sleep past the request deadline"
+    refute result[:success]
+    assert result[:error].include?("request deadline exceeded"), result[:error]
+    assert result[:detail][:deadline_hit]
+  end
+
   def test_with_auto_select_success_on_first_provider
     @selector._providers = [
       {"provider" => "openai", "model" => "gpt-4", "base_url" => "https://api.openai.com/v1", "api_key" => "k"}
@@ -991,9 +1021,6 @@ class TTFTTimeoutTest < Minitest::Test
 
     def finish
       @started = false
-    end
-
-    def close
       @closed = true
     end
 

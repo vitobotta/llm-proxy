@@ -357,11 +357,28 @@ class TestConfigValidator < Minitest::Test
     assert(errors.any? { |e| e.include?("Model entry must be a mapping") }, errors.inspect)
   end
 
-  def test_rejects_non_string_api_key
+  def test_numeric_api_key_is_accepted_with_warning
     cfg = base
     cfg["providers"]["p_a"]["api_key"] = 12345
+    errors, warnings = validate(cfg)
+    assert_empty errors, errors.inspect
+    assert(warnings.any? { |w| w.include?("p_a") && w.include?("api_key") }, warnings.inspect)
+  end
+
+  def test_rejects_boolean_api_key
+    cfg = base
+    cfg["providers"]["p_a"]["api_key"] = true
     errors, _ = validate(cfg)
     assert(errors.any? { |e| e.include?("api_key must be a string") }, errors.inspect)
+  end
+
+  def test_ignores_non_string_api_key_when_api_keys_list_present
+    cfg = base
+    cfg["providers"]["p_a"]["api_key"] = false
+    cfg["providers"]["p_a"]["api_keys"] = ["real-key"]
+    errors, warnings = validate(cfg)
+    assert_empty errors, errors.inspect
+    refute(warnings.any? { |w| w.include?("api_key") }, warnings.inspect)
   end
 
   def test_rejects_duplicate_model_names
@@ -406,5 +423,84 @@ class TestConfigValidator < Minitest::Test
     errors, warnings = validate(cfg)
     assert_empty errors, errors.inspect
     refute(warnings.any? { |w| w.include?("placeholder") || w.include?("shorter than 16") }, warnings.inspect)
+  end
+
+  def test_nil_auth_token_means_unset
+    errors, warnings = validate(base.merge("auth" => {"token" => nil}))
+    assert_empty errors, errors.inspect
+    assert(warnings.any? { |w| w.include?("auth.token is not set") }, warnings.inspect)
+  end
+
+  def test_nil_metrics_token_means_fallback
+    errors, _ = validate(base.merge("auth" => {"token" => "x" * 32, "metrics_token" => nil}))
+    assert_empty errors, errors.inspect
+  end
+
+  def test_token_length_boundary_warns_at_15_and_not_at_16
+    _, warnings15 = validate(base.merge("auth" => {"token" => "a" * 15}))
+    assert(warnings15.any? { |w| w.include?("shorter than 16") }, warnings15.inspect)
+    _, warnings16 = validate(base.merge("auth" => {"token" => "a" * 16}))
+    refute(warnings16.any? { |w| w.include?("shorter than 16") || w.include?("placeholder") }, warnings16.inspect)
+  end
+
+  def test_warns_on_your_secret_placeholder
+    _, warnings = validate(base.merge("auth" => {"token" => "your-secret-token-123456"}))
+    assert(warnings.any? { |w| w.include?("placeholder") }, warnings.inspect)
+  end
+
+  def test_placeholder_token_predicate
+    assert ConfigValidator.placeholder_token?("change-me-generate-a-random-token")
+    assert ConfigValidator.placeholder_token?("short")
+    assert ConfigValidator.placeholder_token?("")
+    refute ConfigValidator.placeholder_token?("0123456789abcdef0123456789abcdef")
+    refute ConfigValidator.placeholder_token?(nil)
+  end
+
+  # -- section mapping validation ------------------------------------
+
+  def test_rejects_scalar_sections_without_raising
+    [["auth", false], ["performance", false], ["retries", 3], ["logging", "info"]].each do |key, value|
+      errors, _ = validate(base.merge(key => value))
+      assert(errors.any? { |e| e.include?("'#{key}' must be a mapping") }, "#{key}: #{errors.inspect}")
+    end
+  end
+
+  def test_rejects_non_mapping_auth
+    errors, _ = validate(base.merge("auth" => "token"))
+    assert(errors.any? { |e| e.include?("'auth' must be a mapping") }, errors.inspect)
+  end
+
+  def test_rejects_scalar_provider_entry_under_model
+    cfg = base
+    cfg["models"][0]["providers"] << "p_a"
+    errors, _ = validate(cfg)
+    assert(errors.any? { |e| e.include?("provider entry that is not a mapping") }, errors.inspect)
+  end
+
+  def test_rejects_mapping_in_place_of_model_providers_list
+    cfg = base
+    cfg["models"][0]["providers"] = {"provider" => "p_a"}
+    errors, _ = validate(cfg)
+    assert(errors.any? { |e| e.include?("providers must be a list") }, errors.inspect)
+  end
+
+  def test_accepts_zero_probe_max_per_minute_as_unlimited
+    cfg = base.merge("performance" => {"probe_max_per_minute" => 0})
+    errors, _ = validate(cfg)
+    assert_empty errors, errors.inspect
+  end
+
+  def test_rejects_non_positive_quota_pause_default_seconds
+    cfg = base.merge("performance" => {"quota_pause_default_seconds" => 0})
+    errors, _ = validate(cfg)
+    assert(errors.any? { |e| e.include?("quota_pause_default_seconds") }, errors.inspect)
+  end
+
+  def test_validates_allowed_hosts_list
+    errors, _ = validate(base.merge("server" => {"allowed_hosts" => "example.com"}))
+    assert(errors.any? { |e| e.include?("allowed_hosts") }, errors.inspect)
+
+    errors, _ = validate(base.merge("server" => {"allowed_hosts" => ["mybox.tailnet.ts.net"]}))
+    assert_empty errors, errors.inspect
   end
 end

@@ -321,4 +321,35 @@ class TestConfigStore < Minitest::Test
 
     assert_same old_sel, ConfigStore.selectors["test-model"]
   end
+
+  def test_loads_quota_pause_default_seconds_from_performance
+    cfg = MOCK_CONFIG.merge("performance" => {"probing_enabled" => false, "quota_pause_default_seconds" => 7})
+    ConfigStore.load!(cfg, logger: NullLogger.new)
+    assert_equal 7, ConfigStore.quota_pause_default_seconds
+  end
+
+  def test_loads_allowed_hosts_from_server_section
+    cfg = MOCK_CONFIG.merge("server" => {"allowed_hosts" => ["MyBox.Tailnet.ts.net"]})
+    ConfigStore.load!(cfg, logger: NullLogger.new)
+    assert_equal ["mybox.tailnet.ts.net"], ConfigStore.allowed_hosts
+  end
+
+  def test_boot_rejects_list_shaped_providers_with_validator_error
+    logger = Class.new(NullLogger) do
+      attr_reader :errors
+      def initialize
+        super
+        @errors = []
+      end
+
+      def error(msg)
+        @errors << msg
+      end
+    end.new
+    ConfigStore.instance_variable_set(:@data, {})
+    assert_raises(SystemExit) do
+      ConfigStore.load!(MOCK_CONFIG.merge("providers" => ["a"]), logger: logger)
+    end
+    assert(logger.errors.any? { |e| e.include?("'providers' must be a mapping") }, logger.errors.inspect)
+  end
 end

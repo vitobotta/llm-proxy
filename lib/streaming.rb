@@ -306,7 +306,7 @@ module Streaming
   # client, accumulate it, or do nothing.
   #
   # When ttft_timeout is set and http is provided, a background timer thread
-  # closes the http connection after ttft_timeout seconds if no first token
+  # finishes the http connection after ttft_timeout seconds if no first token
   # (thinking or content) has arrived. This proactively breaks read_body out
   # of its blocking wait — the application-level check alone can only fire
   # when a chunk arrives, which never happens if the provider sends nothing.
@@ -325,11 +325,12 @@ module Streaming
 
     if ttft_timeout && http
       ttft_timer = Thread.new do
+        Thread.current.report_on_exception = false
         sleep(ttft_timeout)
         ttft_lock.synchronize { ttft_fired = true }
-        http.close
-      rescue
-        # Thread killed or http already closed — timer cancelled, no-op
+        http.finish
+      rescue IOError
+        # Thread killed or connection already closed — timer cancelled, no-op
       end
     end
 
@@ -351,8 +352,8 @@ module Streaming
         end
         yield(chunk, cr, now) if block_given?
       end
-    rescue IOError # includes EOFError, raised by the ttft timer's http.close
-      if ttft_lock.synchronize { ttft_fired }
+    rescue IOError # includes EOFError; raised when the ttft timer finishes the connection
+      if ttft_lock.synchronize { ttft_fired } && tracker.first_token.nil?
         raise HTTPSupport::TTFTTimeoutError, "No first token within #{ttft_timeout}s"
       else
         raise

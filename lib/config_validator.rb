@@ -34,6 +34,15 @@ module ConfigValidator
     [errors, warnings]
   end
 
+  # True when a token is blank, shorter than 16 characters, or looks like the
+  # example/placeholder values people copy from docs. Used for the validator
+  # warning and for the production boot gate.
+  def self.placeholder_token?(value)
+    return false unless value.is_a?(String)
+    stripped = value.strip
+    stripped.empty? || stripped.length < 16 || stripped.match?(/change[-_ ]?me|your[-_ ]?secret|placeholder/i)
+  end
+
   # `private` on `def self.x` in a module is a no-op — see private_class_method below.
 
   def self.run_checks(config)
@@ -43,6 +52,14 @@ module ConfigValidator
     unless config.is_a?(Hash)
       return [["Config root must be a mapping of top-level settings (got #{config.class})"], warnings]
     end
+
+    # Reject scalar/list sections before any `config.dig(...)` below can raise
+    # TypeError (e.g. `auth: false` or `performance: false`).
+    %w[auth retries timeouts performance limits metrics logging tracking server].each do |k|
+      v = config[k]
+      errors << "'#{k}' must be a mapping" unless v.nil? || v.is_a?(Hash)
+    end
+    return [errors, warnings] unless errors.empty?
 
     providers = config["providers"]
     if providers.nil? || (providers.is_a?(Hash) && providers.empty?)
@@ -77,12 +94,25 @@ module ConfigValidator
         # boolean/mapping/number can never silently become a credential.
         if api_keys.any? { |k| !k.is_a?(String) || k.strip.empty? }
           errors << "Provider '#{name}' api_keys entries must be non-empty strings"
-        elsif api_keys.any? && p["api_key"].to_s.strip != ""
+        elsif api_keys.any? && p["api_key"].is_a?(String) && !p["api_key"].strip.empty?
           warnings << "Provider '#{name}' sets both api_key and api_keys — api_keys takes precedence"
         end
       end
-      if p.key?("api_key") && !p["api_key"].nil? && !p["api_key"].is_a?(String)
-        errors << "Provider '#{name}' api_key must be a string"
+      if p.key?("api_key") && !p["api_key"].nil?
+        # A numeric key (common for local OpenAI-compatible servers) worked
+        # before validation existed because KeyRotator stringifies it. Accept
+        # it with a warning instead of aborting boot. Booleans, dates and
+        # containers stay rejected. Ignore api_key when api_keys is present:
+        # api_keys takes precedence.
+        keys_present = api_keys.is_a?(Array) && api_keys.any?
+        unless keys_present
+          api_key = p["api_key"]
+          if api_key.is_a?(Numeric)
+            warnings << "Provider '#{name}' api_key is a number — quote it in config.yaml so it is read as a string"
+          elsif !api_key.is_a?(String)
+            errors << "Provider '#{name}' api_key must be a string"
+          end
+        end
       end
       if KeyRotator.extract_keys(p).empty?
         errors << "Provider '#{name}' has no api_key (set api_key or a non-empty api_keys list)"
@@ -170,20 +200,21 @@ module ConfigValidator
       warnings << "No providers defined"
     end
 
-    auth = config["auth"]
-    if auth && !auth.is_a?(Hash)
-      errors << "'auth' must be a mapping"
-    else
-      token = config.dig("auth", "token")
+    auth = config["auth"] || {}
+    if auth.is_a?(Hash)
+      token = auth["token"]
       if token.nil? || (token.is_a?(String) && token.strip.empty?)
         warnings << "auth.token is not set — incoming requests are unauthenticated; set auth.token to protect the proxy"
       end
       %w[token metrics_token].each do |key|
-        next unless auth.is_a?(Hash) && auth.key?(key)
+        next unless auth.key?(key)
         value = auth[key]
+        # YAML null (blank `token:`) means unset, not an invalid type:
+        # metrics_token nil falls back to auth.token and token nil disables auth.
+        next if value.nil?
         if !value.is_a?(String) || value.strip.empty?
           errors << "auth.#{key} must be a non-empty string"
-        elsif value.strip.length < 16 || value.match?(/change[-_ ]?me|your[-_ ]?secret|placeholder/i)
+        elsif placeholder_token?(value)
           warnings << "auth.#{key} looks like a placeholder or is shorter than 16 characters — use a long random value (e.g. `openssl rand -hex 32`)"
         end
       end
@@ -225,8 +256,20 @@ module ConfigValidator
     end
 
     if (n = config.dig("performance", "probe_max_per_minute"))
-      if !n.is_a?(Integer) || n < 1 || n > 10_000
-        errors << "performance.probe_max_per_minute must be 1..10000 (got #{n.inspect})"
+      if !n.is_a?(Integer) || n < 0 || n > 10_000
+        errors << "performance.probe_max_per_minute must be 0..10000 (got #{n.inspect})"
+      end
+    end
+
+    if (n = config.dig("performance", "quota_pause_default_seconds"))
+      if !n.is_a?(Numeric) || n <= 0
+        errors << "performance.quota_pause_default_seconds must be a positive number (got #{n.inspect})"
+      end
+    end
+
+    if (hosts = config.dig("server", "allowed_hosts"))
+      if !hosts.is_a?(Array) || hosts.any? { |h| !h.is_a?(String) || h.strip.empty? }
+        errors << "server.allowed_hosts must be a list of non-empty hostnames"
       end
     end
 

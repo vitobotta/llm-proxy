@@ -2,6 +2,8 @@
 
 require "json"
 require "uri"
+require "ipaddr"
+require "securerandom"
 require "rack/utils"
 
 # Sinatra helpers shared by the data-plane and admin routes: JSON error
@@ -24,9 +26,34 @@ module RequestHelpers
 
   def human_size(bytes)
     if bytes >= 1024 * 1024
-      "#{(bytes / (1024.0 * 1024)).round(1)}MB"
+      mb = bytes / 1_048_576.0
+      "#{(mb % 1).zero? ? mb.to_i : mb.round(1)}MB"
     else
-      "#{[bytes / 1024.0, 1].max.round}KB"
+      kb = [bytes / 1024.0, 1].max.round
+      (kb >= 1024) ? "1MB" : "#{kb}KB"
+    end
+  end
+
+  # Assigns the per-request id used in logs and the X-Request-Id response
+  # header. Kept in a helper so the minimal test app exercises the same
+  # wiring as the production before-hook.
+  def begin_request!
+    @request_id = SecureRandom.hex(8)
+    @request_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    @client_ip = request.ip
+    Thread.current[:request_id] = @request_id
+    headers["X-Request-Id"] = @request_id
+  end
+
+  # Single auth decision for the production before-hook and the test app:
+  # bearer token when one is configured and the path requires it, otherwise
+  # the host/origin guard for unauthenticated mode.
+  def authorize_request!
+    auth_token = ConfigStore.auth_token
+    if auth_token && requires_auth?(request.path)
+      require_bearer_token!(auth_token)
+    elsif !auth_token
+      reject_untrusted_browser_request!
     end
   end
 
@@ -111,10 +138,22 @@ module RequestHelpers
   # disabled so the proxy is reachable under any hostname; without this guard
   # any web page a user visits could send cross-origin requests to a local
   # proxy (DNS rebinding / simple cross-origin POST burning provider credits).
-  # Non-browser clients send no Origin header and are unaffected; browser
-  # requests are allowed when the Origin host matches the Host header host
-  # (e.g. a same-host UI on another port).
-  def reject_cross_origin_browser_request!
+  # Non-browser clients send no Origin header and are unaffected.
+  #
+  # Two checks:
+  # 1. The raw Host header must be a loopback name (`localhost`, `*.localhost`),
+  #    an IP literal, or listed in `server.allowed_hosts` (Tailscale/custom
+  #    DNS setups). This blocks DNS rebinding, where the browser sends a
+  #    matching Origin and Host on the attacker's hostname.
+  # 2. A browser Origin header, when present, must match the raw Host hostname
+  #    (case-insensitively) — never `request.host`, which honours
+  #    X-Forwarded-Host.
+  def reject_untrusted_browser_request!
+    hostname = request_hostname
+    unless allowed_host?(hostname)
+      halt json_error(status: 403, message: "Host not permitted", type: "forbidden")
+    end
+
     origin = request.env["HTTP_ORIGIN"]
     return if origin.nil? || origin.empty?
     origin_host = begin
@@ -122,7 +161,33 @@ module RequestHelpers
     rescue URI::InvalidURIError
       nil
     end
-    return if origin_host && !origin_host.empty? && origin_host.casecmp?(request.host.to_s)
+    return if origin_host && !origin_host.empty? && origin_host.casecmp?(hostname)
     halt json_error(status: 403, message: "Cross-origin browser requests are not allowed", type: "forbidden")
+  end
+
+  def request_hostname
+    raw = request.env["HTTP_HOST"].to_s.strip
+    return nil if raw.empty?
+    if raw.start_with?("[")
+      m = /\A\[([^\]]+)\](?::\d+)?\z/.match(raw)
+      m && m[1].downcase
+    else
+      raw.sub(/:\d+\z/, "").downcase
+    end
+  end
+
+  def allowed_host?(hostname)
+    return false if hostname.nil? || hostname.empty?
+    return true if hostname == "localhost" || hostname.end_with?(".localhost")
+    return true if ip_literal?(hostname)
+    allowed = (ConfigStore.respond_to?(:allowed_hosts) ? ConfigStore.allowed_hosts : nil) || []
+    allowed.any? { |h| h.to_s.strip.downcase == hostname }
+  end
+
+  def ip_literal?(hostname)
+    IPAddr.new(hostname)
+    true
+  rescue IPAddr::InvalidAddressError
+    false
   end
 end

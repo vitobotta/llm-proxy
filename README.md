@@ -298,7 +298,7 @@ auth:
 
 `auth.token` is required in production — the proxy refuses to start without it — and optional in development. `/health` is always public so load balancers can probe it. `/v1/health/detail` requires authentication and returns detailed per-provider stats. `/metrics` is gated by `auth.metrics_token` when set; otherwise it falls back to `auth.token`, and is public only when neither is configured. Token comparison is constant-time.
 
-When `auth.token` is not configured (development), the proxy rejects cross-origin browser requests (`Origin` hostname different from the `Host` header) so a local unauthenticated proxy can't be driven by an arbitrary web page. Non-browser clients send no `Origin` header and are unaffected; same-host browser UIs are allowed. Under `RACK_ENV=production` with `auth.token` set, this guard is not needed because every path requires the bearer token.
+When `auth.token` is not configured (development), the proxy only accepts requests whose raw `Host` header is `localhost`, a loopback IP literal, or listed under `server.allowed_hosts` (for Tailscale or custom DNS hostnames), and it rejects browser requests whose `Origin` hostname differs from `Host` (or is `null`). Non-browser clients send no `Origin` header and are unaffected. Under `RACK_ENV=production` with `auth.token` set, every path except `/health` requires the bearer token, so this guard does not apply.
 
 </details>
 

@@ -64,12 +64,24 @@ class ProviderSelector
         0o600
       end
       tmp = "#{config_path}.tmp.#{Process.pid}"
-      File.open(tmp, File::WRONLY | File::CREAT | File::TRUNC, mode) do |f|
-        f.write(yaml_content)
-        f.fsync
+      begin
+        File.open(tmp, File::WRONLY | File::CREAT | File::TRUNC, mode) do |f|
+          # Narrow a pre-existing temp file (e.g. left at 0644 by an earlier
+          # failed rename under the same PID) before writing secrets into it.
+          f.chmod(mode)
+          f.write(yaml_content)
+          f.fsync
+        end
+        File.chmod(mode, tmp)
+        File.rename(tmp, config_path)
+      rescue
+        begin
+          File.delete(tmp) if File.exist?(tmp)
+        rescue SystemCallError
+          nil
+        end
+        raise
       end
-      File.chmod(mode, tmp)
-      File.rename(tmp, config_path)
     end
   rescue => e
     msg = "[#{model_name}] Failed to persist active provider: #{e.class}: #{e.message}"
@@ -453,6 +465,8 @@ class ProviderSelector
     @lock.synchronize do
       {
         active_provider: @providers[@active_index]["provider"],
+        active_key: @keys[@active_index],
+        config_primary: @keys[find_initial_active_index(@model_config)],
         samples: @samples.transform_values do |arr|
           arr.map { |s| sample_to_hash(s) }
         end,
@@ -471,10 +485,28 @@ class ProviderSelector
     @lock.synchronize do
       now = Time.now.to_f
       if state.key?("active_provider")
-        idx = @providers.index { |p| p["provider"] == state["active_provider"] }
-        if idx
-          @active_index = idx
-          @cached_ordered = nil
+        current_primary = @keys[find_initial_active_index(@model_config)]
+        saved_primary = state["config_primary"]
+        # Only overlay the saved selection while the operator's primary flag
+        # is unchanged. If config.yaml's primary moved while the proxy was
+        # stopped, the edit wins; an unchanged config still recovers the saved
+        # selection after a crash. State files written before config_primary
+        # existed are treated as unchanged for backward compatibility.
+        if saved_primary.nil? || saved_primary == current_primary
+          idx = nil
+          if state["active_key"]
+            key_idx = @keys.index(state["active_key"])
+            idx = key_idx if key_idx
+          end
+          if idx.nil?
+            name = state["active_provider"]
+            matches = @providers.each_index.select { |i| @providers[i]["provider"] == name }
+            idx = matches.first if matches.size == 1
+          end
+          if idx
+            @active_index = idx
+            @cached_ordered = nil
+          end
         end
       end
 

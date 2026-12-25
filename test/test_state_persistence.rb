@@ -664,6 +664,58 @@ class TestStatePersistence < Minitest::Test
     end
   end
 
+  def test_restore_honours_primary_edit_made_while_stopped
+    old_env = ENV["STATE_DIR"]
+    ENV["STATE_DIR"] = @tmpdir
+    begin
+      sel_old = ProviderSelector.new("test-model", @providers, model_config: @model_config)
+      old_selectors = {"test-model" => sel_old}
+      ConfigStore.singleton_class.class_eval do
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
+        define_method(:selectors) { old_selectors }
+      end
+      StatePersistence.save(logger: NullLogger.new)
+
+      new_model_config = {"name" => "test-model", "providers" => [
+        {"provider" => "prov_a", "model" => "m-a"},
+        {"provider" => "prov_b", "model" => "m-b", "primary" => true}
+      ]}
+      sel_new = ProviderSelector.new("test-model", @providers, model_config: new_model_config)
+      new_selectors = {"test-model" => sel_new}
+      new_models = {"test-model" => new_model_config}
+      ConfigStore.singleton_class.class_eval do
+        define_method(:selectors) { new_selectors }
+        define_method(:models) { new_models }
+      end
+
+      StatePersistence.restore!(logger: NullLogger.new)
+
+      assert_equal "prov_b", sel_new.active_provider_name,
+        "an operator edit to primary made while stopped must win over saved state"
+    ensure
+      ConfigStore.singleton_class.class_eval do
+        if method_defined?(:__orig_sp_sel) || private_method_defined?(:__orig_sp_sel)
+          alias_method :selectors, :__orig_sp_sel
+          remove_method :__orig_sp_sel
+        end
+        if method_defined?(:__orig_sp_mod) || private_method_defined?(:__orig_sp_mod)
+          alias_method :models, :__orig_sp_mod
+          remove_method :__orig_sp_mod
+        end
+      end
+      ENV["STATE_DIR"] = old_env
+    end
+  end
+
   private
 
   def write_state_file(selectors)

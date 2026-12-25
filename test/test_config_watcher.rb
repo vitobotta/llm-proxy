@@ -167,6 +167,18 @@ class TestConfigWatcher < Minitest::Test
     assert_equal before_count, ConfigStore.__reload_counter.size
   end
 
+  def test_stop_returns_promptly_with_long_poll_interval
+    ConfigWatcher.start!(logger: @logger, poll_interval: 60)
+    sleep 0.05
+    before_count = ConfigStore.__reload_counter.size
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    ConfigWatcher.stop!
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+    assert_operator elapsed, :<, 0.5, "stop! must not wait for the poll interval (took #{elapsed.round(2)}s)"
+    assert_equal before_count, ConfigStore.__reload_counter.size
+  end
+
   def test_stale_expected_hash_does_not_swallow_a_later_change
     ConfigWatcher.expecting_write!("content that never lands")
     new_cfg = MOCK_CONFIG.merge("retries" => {"max_attempts" => 6, "backoff_base" => 1})

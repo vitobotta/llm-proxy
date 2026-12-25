@@ -407,7 +407,8 @@ class ReviewHttpSupportFixesTest < Minitest::Test
       "content-length" => "42",
       "transfer-encoding" => "chunked",
       "connection" => "keep-alive",
-      "set-cookie" => "session=abc"
+      "set-cookie" => "session=abc",
+      "x-request-id" => "upstream-request-id"
     )
 
     headers = HTTPSupport.forwardable_response_headers(resp)
@@ -417,6 +418,7 @@ class ReviewHttpSupportFixesTest < Minitest::Test
     refute headers.key?("Transfer-Encoding")
     refute headers.key?("Connection")
     refute headers.key?("Set-Cookie"), "upstream cookies must not leak to the client"
+    refute headers.key?("X-Request-Id"), "the proxy's own X-Request-Id must not be overwritten by upstream"
   end
 
   class AgeMockHttp

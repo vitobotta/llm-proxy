@@ -57,9 +57,13 @@ LOG_LEVELS = {
   "warn" => Logger::WARN,
   "error" => Logger::ERROR
 }.freeze
-BOOT_LOGGER.level = LOG_LEVELS.fetch(RAW_CONFIG.dig("logging", "level"), Logger::INFO)
+# Read logging settings defensively before validation runs: a scalar `logging:`
+# would otherwise raise NoMethodError/TypeError here instead of producing the
+# validator's "'logging' must be a mapping" error.
+LOGGING_CONFIG = RAW_CONFIG["logging"].is_a?(Hash) ? RAW_CONFIG["logging"] : {}
+BOOT_LOGGER.level = LOG_LEVELS.fetch(LOGGING_CONFIG["level"], Logger::INFO)
 
-BOOT_LOGGER.formatter = if RAW_CONFIG.dig("logging", "format") == "json"
+BOOT_LOGGER.formatter = if LOGGING_CONFIG["format"] == "json"
   # JSON formatter: caller can pass a String (becomes `message` field) or a
   # Hash (fields spread into the JSON record). Thread-local request_id is
   # included automatically when set by the before-hook.
@@ -96,7 +100,8 @@ class LLMProxy < Sinatra::Base
   # Sinatra 4.1+ enables host authorization by default in development,
   # permitting only localhost/.test/IPs. The proxy is meant to be reachable
   # under any hostname (reverse proxies, Tailscale, custom DNS), so accept
-  # every Host header — request auth is enforced by auth.token instead.
+  # every Host header here — request auth is enforced by auth.token, and the
+  # unauthenticated mode host/origin guard lives in RequestHelpers.
   set :host_authorization, {permitted_hosts: []}
 
   ConfigStore.load!(RAW_CONFIG, logger: BOOT_LOGGER)
@@ -105,6 +110,10 @@ class LLMProxy < Sinatra::Base
   if ENV.fetch("RACK_ENV", "development") == "production"
     unless ConfigStore.auth_token
       BOOT_LOGGER.error("[BOOT] auth.token must be set in production. Refusing to start.")
+      exit(78)
+    end
+    if ConfigValidator.placeholder_token?(ConfigStore.auth_token)
+      BOOT_LOGGER.error("[BOOT] auth.token is a placeholder or too short — generate a real secret with `openssl rand -hex 32`. Refusing to start in production.")
       exit(78)
     end
   elsif !ConfigStore.auth_token
@@ -118,11 +127,7 @@ class LLMProxy < Sinatra::Base
   end
 
   before do
-    @request_id = SecureRandom.hex(8)
-    @request_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    @client_ip = request.ip
-    Thread.current[:request_id] = @request_id
-    headers["X-Request-Id"] = @request_id
+    begin_request!
     settings.logger.info("[#{@request_id}] #{request.request_method} #{request.path} from #{@client_ip}")
 
     if HTTPSupport.shutting_down?
@@ -131,12 +136,7 @@ class LLMProxy < Sinatra::Base
     HTTPSupport.in_flight_increment!
     @in_flight_counted = true
 
-    auth_token = ConfigStore.auth_token
-    if auth_token && requires_auth?(request.path)
-      require_bearer_token!(auth_token)
-    elsif !auth_token
-      reject_cross_origin_browser_request!
-    end
+    authorize_request!
   end
 
   # Finalises request accounting exactly once. Called from the `after`

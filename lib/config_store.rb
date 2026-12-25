@@ -103,6 +103,7 @@ module ConfigStore
   def self.auth_token = @data[:auth_token]
   def self.metrics_token = @data[:metrics_token]
   def self.max_body_size = @data[:max_body_size]
+  def self.allowed_hosts = @data[:allowed_hosts]
   def self.tracking_enabled = @data[:tracking_enabled]
   def self.probing_enabled = @data[:probing_enabled]
   def self.auto_switch = @data[:auto_switch]
@@ -143,8 +144,11 @@ module ConfigStore
   # private — internal helpers, not part of the public ConfigStore API.
 
   def self.build_data(raw, logger)
-    providers = (raw["providers"] || {}).transform_values(&:freeze).freeze
+    # Validate before touching the config structurally: a list-shaped
+    # `providers:` would raise NoMethodError in transform_values below and
+    # bypass the validator's clear mapping error on boot.
     ConfigValidator.validate!(raw, logger) if @data.empty?
+    providers = (raw["providers"] || {}).transform_values(&:freeze).freeze
 
     sample_window = raw.dig("performance", "sample_window") || ProviderSelector::DEFAULT_SAMPLE_WINDOW
     tracking_enabled = raw.dig("tracking", "enabled") != false
@@ -192,6 +196,7 @@ module ConfigStore
       auth_token: raw.dig("auth", "token"),
       metrics_token: raw.dig("auth", "metrics_token"),
       max_body_size: raw.dig("limits", "max_request_body") || 10 * 1024 * 1024,
+      allowed_hosts: (raw.dig("server", "allowed_hosts") || []).map { |h| h.to_s.strip.downcase }.freeze,
       tracking_enabled: tracking_enabled,
       probing_enabled: probing_enabled,
       auto_switch: auto_switch,
@@ -201,6 +206,7 @@ module ConfigStore
       max_attempts: raw.dig("retries", "max_attempts") || 3,
       backoff_base: raw.dig("retries", "backoff_base") || 2,
       max_rounds: raw.dig("retries", "max_rounds") || 3,
+      quota_pause_default_seconds: raw.dig("performance", "quota_pause_default_seconds"),
       tps_log_interval: raw.dig("metrics", "tps_log", "interval") || TpsReporter::DEFAULT_INTERVAL,
       tps_log_activity_window: raw.dig("metrics", "tps_log", "activity_window") || TpsReporter::DEFAULT_ACTIVITY_WINDOW,
       tps_log_eval_window: raw.dig("metrics", "tps_log", "eval_window") || TpsReporter::DEFAULT_EVAL_WINDOW,

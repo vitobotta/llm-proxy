@@ -150,6 +150,14 @@ auth:
   # Optional separate token gating only /metrics (falls back to auth.token):
   # metrics_token: "change-me-generate-a-separate-token"
 
+# Unauthenticated-mode host guard (used when auth.token is unset).
+# Requests whose raw Host header is not localhost, a loopback IP, or listed
+# here are rejected with 403 so a web page can't reach a local proxy through
+# DNS rebinding. Add custom hostnames (Tailscale MagicDNS, custom DNS) here.
+# server:
+#   allowed_hosts:
+#     - "mybox.tailnet.ts.net"
+
 # Performance tracking (disable for zero-overhead passthrough)
 tracking:
   enabled: true       # set false to skip TPS calculation and token counting

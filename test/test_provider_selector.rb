@@ -611,7 +611,7 @@ class TestProviderSelector < Minitest::Test
     end
   end
 
-  def test_persist_active_provider_ignores_out_of_range_index
+  def test_persist_active_provider_ignores_negative_index
     require_relative "../lib/config_store"
     mock_path = File.join(__dir__, "tmp_oob_config_#{Process.pid}.yaml")
     old_method = ProviderSelector.method(:config_path)
@@ -619,19 +619,144 @@ class TestProviderSelector < Minitest::Test
       cfg = MOCK_CONFIG.merge(
         "models" => [{
           "name" => "test-model",
-          "providers" => [{"provider" => "prov_a", "model" => "model-a"}]
+          "providers" => [
+            {"provider" => "prov_a", "model" => "model-a", "primary" => true},
+            {"provider" => "prov_b", "model" => "model-b"}
+          ]
         }]
       )
       original = YAML.dump(cfg)
       File.write(mock_path, original)
       ProviderSelector.define_singleton_method(:config_path) { mock_path }
 
-      ProviderSelector.persist_active_provider("test-model", 99, logger: NullLogger.new)
+      ProviderSelector.persist_active_provider("test-model", -1, logger: NullLogger.new)
 
-      assert_equal original, File.read(mock_path), "out-of-range index must not corrupt the config file"
+      assert_equal original, File.read(mock_path), "negative index must not mark the last provider primary"
     ensure
       ProviderSelector.define_singleton_method(:config_path, old_method)
       File.delete(mock_path) if File.exist?(mock_path)
     end
+  end
+
+  def test_persist_active_provider_narrows_preexisting_temp_file_before_write
+    require_relative "../lib/config_store"
+    mock_path = File.join(__dir__, "tmp_preexist_config_#{Process.pid}.yaml")
+    tmp_path = "#{mock_path}.tmp.#{Process.pid}"
+    old_method = ProviderSelector.method(:config_path)
+    observed_mode = nil
+    logs = []
+    logger = Class.new(NullLogger) do
+      define_method(:warn) { |m| logs << m }
+    end.new
+    begin
+      cfg = MOCK_CONFIG.merge(
+        "models" => [{
+          "name" => "test-model",
+          "providers" => [
+            {"provider" => "prov_a", "model" => "model-a", "primary" => true},
+            {"provider" => "prov_b", "model" => "model-b"}
+          ]
+        }]
+      )
+      File.write(mock_path, YAML.dump(cfg))
+      File.chmod(0o600, mock_path)
+      File.write(tmp_path, "stale")
+      File.chmod(0o644, tmp_path)
+      ProviderSelector.define_singleton_method(:config_path) { mock_path }
+      orig_open = File.method(:open)
+      File.define_singleton_method(:open) do |path, *args, **kw, &blk|
+        if path == tmp_path && blk
+          wrapped = proc do |file|
+            file.define_singleton_method(:write) do |data|
+              observed_mode ||= File.stat(path).mode & 0o777
+              super(data)
+            end
+            blk.call(file)
+          end
+          orig_open.call(path, *args, **kw, &wrapped)
+        else
+          orig_open.call(path, *args, **kw, &blk)
+        end
+      end
+
+      ProviderSelector.persist_active_provider("test-model", 1, logger: logger)
+
+      assert_equal 0o600, observed_mode, "temp file must be narrowed before secrets are written (logs: #{logs.inspect})"
+      assert_equal 0o600, File.stat(mock_path).mode & 0o777
+      refute File.exist?(tmp_path)
+    ensure
+      File.define_singleton_method(:open, orig_open) if orig_open
+      ProviderSelector.define_singleton_method(:config_path, old_method)
+      File.delete(mock_path) if File.exist?(mock_path)
+      File.delete(tmp_path) if File.exist?(tmp_path)
+    end
+  end
+
+  def test_persist_active_provider_removes_temp_file_when_rename_fails
+    require_relative "../lib/config_store"
+    mock_path = File.join(__dir__, "tmp_rename_fail_config_#{Process.pid}.yaml")
+    old_method = ProviderSelector.method(:config_path)
+    old_rename = File.method(:rename)
+    begin
+      cfg = MOCK_CONFIG.merge(
+        "models" => [{
+          "name" => "test-model",
+          "providers" => [
+            {"provider" => "prov_a", "model" => "model-a", "primary" => true},
+            {"provider" => "prov_b", "model" => "model-b"}
+          ]
+        }]
+      )
+      original = YAML.dump(cfg)
+      File.write(mock_path, original)
+      ProviderSelector.define_singleton_method(:config_path) { mock_path }
+      File.define_singleton_method(:rename) { |*_args| raise Errno::EIO, "disk error" }
+
+      ProviderSelector.persist_active_provider("test-model", 1, logger: NullLogger.new)
+
+      assert_empty Dir.glob("#{mock_path}.tmp.*"), "failed rename must not leave a credentials copy behind"
+      assert_equal original, File.read(mock_path)
+    ensure
+      File.define_singleton_method(:rename, old_rename)
+      ProviderSelector.define_singleton_method(:config_path, old_method)
+      File.delete(mock_path) if File.exist?(mock_path)
+    end
+  end
+
+  def test_ordered_providers_returns_provider_after_circuit_cooldown
+    providers = [
+      {"provider" => "prov_a", "model" => "m-a", "base_url" => "https://a.example.com/v1", "api_key" => "ka"},
+      {"provider" => "prov_b", "model" => "m-b", "base_url" => "https://b.example.com/v1", "api_key" => "kb"}
+    ]
+    model_config = {"name" => "multi", "providers" => [
+      {"provider" => "prov_a", "model" => "m-a", "primary" => true},
+      {"provider" => "prov_b", "model" => "m-b"}
+    ]}
+    s = ProviderSelector.new("multi", providers, model_config: model_config,
+      circuit_failure_threshold: 2, circuit_cooldown: 0.05)
+    non_active = s.providers[1]
+    2.times { s.record_failure(non_active) }
+    refute_includes s.ordered_providers(auto_switch: false).map { |p| p["provider"] }, "prov_b"
+    sleep 0.1
+    assert_includes s.ordered_providers(auto_switch: false).map { |p| p["provider"] }, "prov_b",
+      "provider must return once its circuit cooldown expires"
+  end
+
+  def test_restore_state_uses_active_key_for_duplicate_provider_names
+    providers = [
+      {"provider" => "p_a", "model" => "small", "base_url" => "https://a.example.com/v1", "api_key" => "k"},
+      {"provider" => "p_a", "model" => "large", "base_url" => "https://a.example.com/v1", "api_key" => "k"}
+    ]
+    model_config = {"name" => "dup", "providers" => [
+      {"provider" => "p_a", "model" => "small"},
+      {"provider" => "p_a", "model" => "large", "primary" => true}
+    ]}
+    sel = ProviderSelector.new("dup", providers, model_config: model_config)
+    state = JSON.parse(JSON.generate(sel.to_state))
+    fresh = ProviderSelector.new("dup", providers, model_config: model_config)
+
+    fresh.restore_state!(state)
+
+    assert_equal "large", fresh.ordered_providers(auto_switch: false).first["model"]
   end
 end
