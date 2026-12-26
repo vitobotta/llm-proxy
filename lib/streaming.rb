@@ -36,6 +36,9 @@ module Streaming
     /(?:^|[^a-zA-Z_])"content"\s*:\s*"[^"]/,
     /(?:^|[^a-zA-Z_])"text"\s*:\s*"[^"]/
   ].freeze
+  # Completed Responses events repeat the reasoning in a "text" field that
+  # CONTENT_PATTERNS would otherwise read as answer output.
+  REASONING_PAYLOAD_PATTERN = /"type"\s*:\s*"reasoning(?:_text)?"|(?:^event:\s*|"type"\s*:\s*")response\.reasoning_\w+\.done/
   # Require at least one tool-call object inside the array: providers often
   # include an empty `"tool_calls":[]` in role/finish deltas, which must not
   # be mistaken for output tokens (it would otherwise set TTFT early).
@@ -227,7 +230,7 @@ module Streaming
       if chunk.match?(TOOL_CALL_PATTERN)
         result.has_tool_call = true
         result.has_content = true
-      else
+      elsif !chunk.match?(REASONING_PAYLOAD_PATTERN)
         result.has_content ||= CONTENT_PATTERNS.any? { |r| chunk.match?(r) }
       end
     end

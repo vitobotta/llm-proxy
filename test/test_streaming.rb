@@ -1034,6 +1034,31 @@ class TestStreaming < Minitest::Test
   def test_parse_chunk_detects_text_starting_with_closing_brace
     assert Streaming.parse_chunk('data: {"choices":[{"text":"}"}]}' + "\n\n").has_content
   end
+
+  def test_parse_chunk_completed_reasoning_payloads_are_not_content
+    {
+      "response.output_item.done" => {"item" => {"type" => "reasoning", "summary" => [{"type" => "summary_text", "text" => "Plan"}]}},
+      "response.content_part.done" => {"part" => {"type" => "reasoning_text", "text" => "Plan"}},
+      "response.reasoning_text.done" => {"text" => "Plan"},
+      "response.reasoning_summary_text.done" => {"text" => "Plan"}
+    }.each do |type, payload|
+      # The type can arrive in the payload or on the event: line only.
+      ["data: #{payload.merge("type" => type).to_json}\n\n", "event: #{type}\ndata: #{payload.to_json}\n\n"].each do |chunk|
+        cr = Streaming.parse_chunk(chunk)
+        refute cr.has_content, chunk
+        assert cr.responses_evidence, chunk
+      end
+    end
+  end
+
+  def test_parse_chunk_completed_reasoning_item_keeps_delta_and_answer
+    item = {"type" => "response.output_item.done", "item" => {"type" => "reasoning", "summary" => [{"type" => "summary_text", "text" => "Plan"}]}}
+    answer = {"type" => "response.output_text.delta", "delta" => "Hi"}
+    assert Streaming.parse_chunk("data: #{item.to_json}\n\n").has_responses_delta
+    assert Streaming.parse_chunk("data: #{item.to_json}\n\ndata: #{answer.to_json}\n\n").has_content
+    message = {"type" => "response.output_item.done", "item" => {"type" => "message", "content" => [{"type" => "output_text", "text" => "Hi"}]}}
+    assert Streaming.parse_chunk("data: #{message.to_json}\n\n").has_content
+  end
 end
 # --- Mock helpers ---
 
