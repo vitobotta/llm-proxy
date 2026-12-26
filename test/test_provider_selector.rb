@@ -475,6 +475,14 @@ class TestProviderSelector < Minitest::Test
     assert_equal 300, m[:total_tokens]
   end
 
+  def test_rolling_tps_ignores_zero_tps_sample
+    selector.update_metrics("prov_a", 1.0, 0.0, tokens: 10)
+    selector.update_metrics("prov_a", 1.0, 50.0, tokens: 100)
+    m = selector.rolling_tps("prov_a", window: 60)
+    refute_nil m
+    assert_in_delta 50.0, m[:aggregate], 0.1
+  end
+
   def test_rolling_tps_aggregate_nil_without_tokens
     # Samples without tokens produce no aggregate and no median/p90
     # (percentiles require samples with >= PERCENTILE_MIN_TOKENS).

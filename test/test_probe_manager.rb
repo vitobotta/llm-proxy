@@ -308,12 +308,29 @@ class ProbeProviderTest < Minitest::Test
     end
   end
 
-  def test_probe_provider_energy_hidden_reasoning_discards_tps
+  def test_probe_provider_energy_hidden_reasoning_uses_total_duration
     now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     usage = {"completion_tokens" => 100, "completion_tokens_details" => {"reasoning_tokens" => 40}}
     stub_streaming(first_token_time: now + 0.1, first_content_time: now + 0.1, last_content_time: now + 0.5, last_any_token_time: now + 0.5, usage_data: usage, server_duration: 2.0) do
       result = ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
-      assert_nil result[:tps], "hidden reasoning makes arrival TTFT unusable for the energy decode window"
+      assert_equal 50.0, result[:tps], "100 tokens / 2.0s total duration"
+    end
+  end
+
+  def test_probe_provider_hidden_reasoning_leaves_groq_timing_alone
+    now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    usage = {"completion_tokens" => 100, "completion_tokens_details" => {"reasoning_tokens" => 40}, "completion_time" => 2.0}
+    stub_streaming(first_token_time: now + 0.1, first_content_time: now + 0.1, last_content_time: now + 0.5, last_any_token_time: now + 0.5, usage_data: usage) do
+      result = ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
+      assert_equal 50.0, result[:tps]
+    end
+  end
+
+  def test_probe_provider_energy_arrival_window_floor
+    now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    stub_streaming(first_token_time: now + 1.05, first_content_time: now + 1.05, last_content_time: now + 2.05, last_any_token_time: now + 2.05, usage_data: {"completion_tokens" => 101}, server_duration: 1.2) do
+      result = ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
+      assert_in_delta 100.0, result[:tps], 0.1, "100 intervals over the observed 1.0s span"
     end
   end
 

@@ -12,9 +12,17 @@ module Streaming
   # Below this completion-token count, the arrival-window TPS fallback
   # (observed tokens / chunk-arrival span) is mostly network jitter, not
   # decode throughput. Suppress it so short requests don't feed noise into
-  # the provider scorer. Server-side timing is gated by MIN_TPS_DURATION.
+  # the provider scorer. Server-side timing is gated by MIN_TPS_DURATION,
+  # unless the server measured a large enough token count directly.
   MIN_ARRIVAL_TPS_TOKENS = 50
   NEGATIVE_TOKEN_LOCK = Mutex.new
+
+  # A server-reported duration carries no network jitter, so a short window
+  # is still trustworthy once the token count is large enough. Derived
+  # windows (subtracting two clocks) must clear MIN_TPS_DURATION outright.
+  def self.trusted_server_window?(tokens, seconds)
+    seconds && seconds > 0 && (seconds >= MIN_TPS_DURATION || tokens.to_i >= MIN_ARRIVAL_TPS_TOKENS)
+  end
 
   def self.reset_negative_token_warnings!
     NEGATIVE_TOKEN_LOCK.synchronize { NEGATIVE_TOKEN_WARNED.clear }
@@ -252,7 +260,7 @@ module Streaming
     value.include?(".") ? value.to_f : value.to_i
   end
 
-  def self.extract_token_counts(usage_data, perf_metrics: nil, server_duration: nil, ttft: nil)
+  def self.extract_token_counts(usage_data, perf_metrics: nil, server_duration: nil, ttft: nil, arrival_window: nil, thinking_streamed: false)
     unless usage_data.is_a?(Hash)
       return {completion: nil, thinking: 0, content: nil, content_clamped: false,
               server_tps: nil, server_ttft: nil, server_tps_source: nil}
@@ -275,11 +283,11 @@ module Streaming
     server_tps_source = nil
 
     # Groq: usage["completion_time"] (decode-only seconds) + prompt_time/queue_time.
-    # Groq's own formula is output_tokens / completion_time. Short windows are
-    # rejected because tiny denominators produce noisy high rates.
+    # Groq's own formula is output_tokens / completion_time. A server-reported
+    # window is trusted outright once the token count is large enough.
     if completion && completion > 1
       groq_completion_time = coerce_number(usage_data["completion_time"])
-      if groq_completion_time && groq_completion_time >= MIN_TPS_DURATION
+      if trusted_server_window?(completion, groq_completion_time)
         server_tps = (completion.to_f / groq_completion_time).round(1)
         server_tps_source = :groq
       end
@@ -294,10 +302,10 @@ module Streaming
     # Generic: usage["tokens_per_second"] — decode-only rate reported by
     # DeepSeek, Kimi (Moonshot), and other vLLM-based/OpenAI-compatible providers.
     # This is the closest to what provider dashboards display. Reject rates
-    # whose implied measurement window is below MIN_TPS_DURATION.
+    # whose implied measurement window is too short for the token count.
     if server_tps.nil? && completion && completion > 1
       tps_field = coerce_number(usage_data["tokens_per_second"])
-      if tps_field && tps_field > 0 && (completion.to_f / tps_field) >= MIN_TPS_DURATION
+      if tps_field && tps_field > 0 && trusted_server_window?(completion, completion.to_f / tps_field)
         server_tps = tps_field.to_f.round(1)
         server_tps_source = :tokens_per_second
       end
@@ -317,7 +325,7 @@ module Streaming
     if perf && server_tps.nil? && completion && completion > 1
       gen_dur = coerce_number(perf["generation-duration"])
       if gen_dur && gen_dur > 0
-        if gen_dur >= MIN_TPS_DURATION
+        if trusted_server_window?(completion, gen_dur)
           server_tps = (completion.to_f / gen_dur).round(1)
           server_tps_source = :fireworks
         end
@@ -332,18 +340,32 @@ module Streaming
     end
 
     # vLLM energy comment: server_duration is the total request time
-    # (prefill + decode). Subtract TTFT (server-side when reported, otherwise
-    # arrival) to get the decode window, so the rate is comparable with the
-    # decode-only TPS from other providers and does not vary with prompt or
-    # reasoning length. The decode window covers completion - 1 intervals.
+    # (prefill + decode). When reasoning is hidden and only reported in usage,
+    # the total duration covers all completion tokens, so completion / sd is a
+    # safe throughput floor. Otherwise derive a decode window: subtract a
+    # server-reported TTFT directly, and for an arrival TTFT never shrink the
+    # window below the token span actually observed (the arrival clock also
+    # includes connection setup and round-trip time).
     if server_tps.nil? && completion && completion > 1
       sd = coerce_number(server_duration)
-      base_ttft = server_ttft || coerce_number(ttft)
-      if sd && sd >= MIN_TPS_DURATION && !base_ttft.nil? && base_ttft >= 0 && sd > base_ttft
-        decode_dur = sd - base_ttft
-        if decode_dur >= MIN_TPS_DURATION
-          server_tps = ((completion - 1).to_f / decode_dur).round(1)
-          server_tps_source = :energy
+      if sd && sd > 0
+        if server_ttft.nil? && thinking.to_i > 0 && !thinking_streamed
+          if trusted_server_window?(completion, sd)
+            server_tps = (completion.to_f / sd).round(1)
+            server_tps_source = :energy
+          end
+        else
+          arrival_ttft = coerce_number(ttft)
+          arrival = coerce_number(arrival_window)
+          decode_dur = if server_ttft
+            sd - server_ttft
+          elsif arrival_ttft
+            [sd - arrival_ttft, arrival || 0].max
+          end
+          if decode_dur && decode_dur >= MIN_TPS_DURATION
+            server_tps = ((completion - 1).to_f / decode_dur).round(1)
+            server_tps_source = :energy
+          end
         end
       end
     end
@@ -468,17 +490,11 @@ module Streaming
   def build_stream_result(log_prefix, tracker, usage_data, perf_metrics: nil, server_duration: nil, request_start: nil)
     request_start ||= @request_start
     arrival_ttft = tracker.first_token ? (tracker.first_token - request_start).round(3) : nil
+    arrival_window = (tracker.first_token && tracker.last_any_token) ? (tracker.last_any_token - tracker.first_token).round(3) : nil
     ttft = arrival_ttft
 
     if usage_data.is_a?(Hash)
-      tokens = Streaming.extract_token_counts(usage_data, perf_metrics: perf_metrics, server_duration: server_duration, ttft: arrival_ttft)
-      if tokens[:server_tps_source] == :energy && tokens[:thinking].to_i > 0 && tracker.first_thinking.nil?
-        # Arrival TTFT points at the first visible content token, not the
-        # hidden reasoning start, so subtracting it from the total duration
-        # would produce a tiny decode window and an absurd TPS.
-        tokens[:server_tps] = nil
-        tokens[:server_tps_source] = nil
-      end
+      tokens = Streaming.extract_token_counts(usage_data, perf_metrics: perf_metrics, server_duration: server_duration, ttft: arrival_ttft, arrival_window: arrival_window, thinking_streamed: !tracker.first_thinking.nil?)
       if tokens[:content_clamped] && Streaming.note_negative_content_once(log_prefix)
         settings.logger.warn("#{log_prefix} provider reported reasoning_tokens (#{tokens[:thinking]}) > completion_tokens (#{tokens[:completion]}); clamping content to 0. This indicates a bug at the provider — please verify their usage accounting.")
       end
