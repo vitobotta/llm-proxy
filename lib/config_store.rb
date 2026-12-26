@@ -179,7 +179,7 @@ module ConfigStore
         "ttft_timeout" => m_ttft
       }.compact.freeze
       models[m["name"]] = model_entry
-      selectors[m["name"]] = ProviderSelector.new(m["name"], provider_list, model_config: m, sample_window: sample_window)
+      selectors[m["name"]] = ProviderSelector.new(m["name"], provider_list, model_config: model_entry, sample_window: sample_window)
     end
 
     {

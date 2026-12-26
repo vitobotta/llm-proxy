@@ -733,6 +733,74 @@ class TestStatePersistence < Minitest::Test
     assert_equal "prov_a", fresh.active_provider_name
   end
 
+  # Two proxy lifetimes through the real boot path. The first has auto_switch
+  # set only under performance and finds no state file, switches to prov_b and
+  # saves. The second loads second_config and restores.
+  def restart_after_global_auto_switch(second_config)
+    old_env = ENV["STATE_DIR"]
+    old_data = ConfigStore.instance_variable_get(:@data)
+    ENV["STATE_DIR"] = @tmpdir
+    first_config = MOCK_CONFIG.merge("performance" => {"probing_enabled" => true, "auto_switch" => true})
+    ConfigStore.instance_variable_set(:@data, {})
+    ConfigStore.load!(first_config, logger: NullLogger.new)
+    ConfigStore.selectors["test-model"].instance_variable_set(:@active_index, 1)
+    StatePersistence.save(logger: NullLogger.new)
+
+    ConfigStore.instance_variable_set(:@data, {})
+    ConfigStore.load!(second_config, logger: NullLogger.new)
+    StatePersistence.restore!(logger: NullLogger.new)
+    ConfigStore.selectors["test-model"].active_provider_name
+  ensure
+    ConfigStore.instance_variable_set(:@data, old_data)
+    ENV["STATE_DIR"] = old_env
+  end
+
+  def test_restore_recovers_switch_when_auto_switch_is_global
+    unchanged = MOCK_CONFIG.merge("performance" => {"probing_enabled" => true, "auto_switch" => true})
+    assert_equal "prov_b", restart_after_global_auto_switch(unchanged),
+      "an unchanged config must recover the saved selection when auto_switch comes from performance"
+  end
+
+  def test_restore_boots_primary_when_global_auto_switch_turned_off
+    disabled = MOCK_CONFIG.merge("performance" => {"probing_enabled" => true, "auto_switch" => false})
+    assert_equal "prov_a", restart_after_global_auto_switch(disabled),
+      "performance.auto_switch turned off while stopped must make the config primary win"
+  end
+
+  def test_failed_config_write_does_not_record_written_primary
+    auto_config = {"name" => "test-model", "auto_switch" => true, "providers" => @model_config["providers"]}
+    mock_path = File.join(@tmpdir, "config.yaml")
+    File.write(mock_path, YAML.dump({"models" => [{"name" => "another-model", "providers" => []}]}))
+    old_method = ProviderSelector.method(:config_path)
+    begin
+      ProviderSelector.define_singleton_method(:config_path) { mock_path }
+      sel = ProviderSelector.new("test-model", @providers, model_config: auto_config)
+      sel.instance_variable_set(:@active_index, 1)
+      assert_nil sel.persist_active_index(logger: NullLogger.new)
+      assert_equal "prov_a", JSON.parse(JSON.generate(sel.to_state))["config_primary"]
+    ensure
+      ProviderSelector.define_singleton_method(:config_path, old_method)
+    end
+  end
+
+  def test_realign_clears_written_primary
+    auto_config = {"name" => "test-model", "auto_switch" => true, "providers" => @model_config["providers"]}
+    mock_path = File.join(@tmpdir, "config.yaml")
+    File.write(mock_path, YAML.dump({"models" => [auto_config]}))
+    old_method = ProviderSelector.method(:config_path)
+    begin
+      ProviderSelector.define_singleton_method(:config_path) { mock_path }
+      sel = ProviderSelector.new("test-model", @providers, model_config: auto_config)
+      sel.instance_variable_set(:@active_index, 1)
+      assert sel.persist_active_index(logger: NullLogger.new)
+      assert_equal "prov_b", JSON.parse(JSON.generate(sel.to_state))["config_primary"]
+      sel.realign_active_index!(auto_config)
+      assert_equal "prov_a", JSON.parse(JSON.generate(sel.to_state))["config_primary"]
+    ensure
+      ProviderSelector.define_singleton_method(:config_path, old_method)
+    end
+  end
+
   def test_restore_honours_primary_edit_made_while_stopped
     old_env = ENV["STATE_DIR"]
     ENV["STATE_DIR"] = @tmpdir
