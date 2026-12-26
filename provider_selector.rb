@@ -11,8 +11,8 @@ class ProviderSelector
   # Samples below this token count are excluded from median/p90 computation.
   # Short requests (5-15 tokens) produce TPS values dominated by TTFT/prefill
   # time, not decode throughput — they're noise that inflates the percentiles.
-  # The token-weighted aggregate already downweights them; this fixes the
-  # percentile computation which treats every sample equally.
+  # The time-weighted aggregate already limits their influence; this fixes
+  # the percentile computation, which treats every sample equally.
   PERCENTILE_MIN_TOKENS = 50
   HYSTERESIS = 0.1
 
@@ -390,17 +390,19 @@ class ProviderSelector
     end
   end
 
-  # Token-weighted aggregate TPS over a rolling window. Each sample's
-  # weight is its token count, so a 10-token request can't dominate a
-  # 2000-token one. The aggregate, median, and p90 all derive from the
-  # same per-sample TPS value, so they are directly comparable regardless
-  # of which server-side timing source (vLLM total-time, Groq decode-only,
-  # tokens_per_second, or the arrival-window fallback) produced it.
+  # Aggregate TPS over a rolling window, computed as total tokens divided by
+  # total generation time. Each sample's decode duration is derived as
+  # tokens / tps, making this a time-weighted mean: a short burst contributes
+  # only its brief generation time instead of skewing the result like an
+  # equal-weight or token-weighted arithmetic mean would. The aggregate,
+  # median, and p90 all derive from the same per-sample TPS value, so they
+  # are directly comparable regardless of which server-side timing source
+  # (Groq decode-only, Fireworks generation timing, tokens_per_second, vLLM
+  # energy decode window, or the arrival-window fallback) produced it.
   #
   # Median and p90 exclude samples below PERCENTILE_MIN_TOKENS — short
-  # requests (5-15 tokens) produce TPS values dominated by TTFT/prefill
-  # time rather than decode throughput, which inflates the percentiles.
-  # The token-weighted aggregate already downweights them naturally.
+  # requests produce TPS values dominated by TTFT/prefill time rather than
+  # decode throughput, which distorts the percentiles.
   # Returns nil when there are no usable samples.
   def rolling_tps(provider_name, window: 60)
     key = state_key(provider_name)
@@ -417,8 +419,7 @@ class ProviderSelector
       median = percentile(tps_values, 0.5)
       p90 = percentile(tps_values, 0.9)
 
-      weighted = samples.filter_map { |s| (s[:tps] && s[:tokens] && s[:tokens] > 0) ? [s[:tps], s[:tokens]] : nil }
-      aggregate = weighted.empty? ? nil : weighted.sum { |tps, tok| tps * tok } / weighted.sum { |_tps, tok| tok }
+      aggregate = aggregate_tps(samples)
 
       total_tokens = samples.sum { |s| s[:tokens] || 0 }
       {aggregate: aggregate&.round(1), median: median&.round(1), p90: p90&.round(1),
@@ -649,10 +650,25 @@ class ProviderSelector
     if tps_samples.empty?
       avg_tps = 0.0
     else
-      weighted = tps_samples.filter_map { |s| (s[:tokens] && s[:tokens] > 0) ? [s[:tps], s[:tokens]] : nil }
-      avg_tps = weighted.empty? ? tps_samples.sum { |s| s[:tps] } / tps_samples.length : weighted.sum { |tps, tok| tps * tok } / weighted.sum { |_tps, tok| tok }
+      weighted = aggregate_tps(tps_samples)
+      avg_tps = weighted || tps_samples.sum { |s| s[:tps] } / tps_samples.length
     end
     {avg_ttft: avg_ttft, avg_tps: avg_tps, sample_count: n}
+  end
+
+  # Total tokens divided by total generation time across samples. This
+  # estimates effective throughput over the window and keeps a short
+  # high-TPS burst from outweighing its brief duration. Returns nil when no
+  # sample has both tps and tokens.
+  def aggregate_tps(samples)
+    usable = samples.filter_map do |s|
+      next unless s[:tps] && s[:tps] > 0 && s[:tokens] && s[:tokens] > 0
+      [s[:tokens].to_f, s[:tokens].to_f / s[:tps]]
+    end
+    return nil if usable.empty?
+    total_time = usable.sum { |_tokens, duration| duration }
+    return nil unless total_time > 0
+    usable.sum { |tokens, _duration| tokens } / total_time
   end
 
   def score_provider(key)

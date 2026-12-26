@@ -302,8 +302,18 @@ class ProbeProviderTest < Minitest::Test
     now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     stub_streaming(first_token_time: now + 0.1, first_content_time: now + 0.1, last_content_time: now + 1.0, last_any_token_time: now + 1.0, usage_data: {"completion_tokens" => 100, "prompt_tokens" => 10}, server_duration: 2.0) do
       result = ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
-      assert result[:tps] && result[:tps] > 0, "tps should use server_duration fallback"
-      assert_equal 50.0, result[:tps], "100 tokens / 2.0s = 50.0 TPS"
+      assert result[:tps] && result[:tps] > 0, "tps should use server_duration decode window"
+      expected = (100 - 1) / (2.0 - result[:ttft])
+      assert_in_delta expected, result[:tps], 0.1, "99 decode intervals / (2.0 - arrival TTFT)"
+    end
+  end
+
+  def test_probe_provider_energy_hidden_reasoning_discards_tps
+    now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    usage = {"completion_tokens" => 100, "completion_tokens_details" => {"reasoning_tokens" => 40}}
+    stub_streaming(first_token_time: now + 0.1, first_content_time: now + 0.1, last_content_time: now + 0.5, last_any_token_time: now + 0.5, usage_data: usage, server_duration: 2.0) do
+      result = ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
+      assert_nil result[:tps], "hidden reasoning makes arrival TTFT unusable for the energy decode window"
     end
   end
 

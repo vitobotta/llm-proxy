@@ -71,7 +71,7 @@ Every incoming request follows this path:
 ### 📊 Observability
 
 - **Per-request streaming stats** — TTFT, content/thinking token counts, and tokens-per-second logged for every streaming response
-- **Periodic TPS logging** — rolling per-provider TPS summary every 5s (token-weighted aggregate, p50/p90)
+- **Periodic TPS logging** — rolling per-provider TPS summary every 5s (time-weighted aggregate, p50/p90)
 - **Prometheus `/metrics`** — request counts/durations, per-provider success/failure counters with a `reason` label, and a per-provider `upstream_ttft_seconds` histogram
 - **Structured JSON logs** — set `logging.format: json` to emit one JSON record per log line with `request_id` threaded through helper calls
 - **Request IDs** — responses produced by the request pipeline carry an `X-Request-Id` header; include it when reporting an issue
@@ -265,7 +265,7 @@ metrics:
                          # accumulated in the eval window. Set 0 to disable.
 ```
 
-A background thread prints a rolling TPS summary for each provider with recent activity. The headline is a token-weighted aggregate (`sum(tokens*tps)/sum(tokens)`), with p50 and p90 for context. Short requests (< 50 tokens) are excluded from percentile computation to avoid TTFT-dominated noise inflating the distribution. The `min_tokens` gate suppresses log lines entirely until enough real generation has accumulated for the statistics to be meaningful.
+A background thread prints a rolling TPS summary for each provider with recent activity. The headline is a time-weighted aggregate: total tokens divided by total generation time (`sum(tokens) / sum(tokens/tps)`), so a short high-TPS burst contributes only its brief generation time instead of skewing the result. Per-request TPS estimates whose measurement window is shorter than 0.1s are discarded, and single-token responses report no TPS. Short requests (< 50 tokens) are excluded from percentile computation to avoid TTFT-dominated noise inflating the distribution. The `min_tokens` gate suppresses log lines entirely until enough real generation has accumulated for the statistics to be meaningful.
 
 </details>
 
@@ -346,9 +346,9 @@ Every streaming chat completion request logs token statistics:
 - **content** — output tokens (`delta.content` / `delta.text`)
 - **thinking** — reasoning tokens (`delta.reasoning_content` / `delta.thinking` / `delta.reasoning`)
 - **ttft** — time to first token. Uses the provider's server-side value when reported (Groq's `queue_time + prompt_time`, Fireworks' `perf_metrics.server-time-to-first-token`); otherwise the measured time from request start to the first thinking or content token
-- **content_tps** — content tokens per second (measured from first content token to last content token)
-- **thinking_tps** — thinking tokens per second (measured from first thinking token to last thinking token)
-- **total_tps** — completion tokens per second. Uses server-side timing when reported by the provider (in priority order: Groq's `usage.completion_time`, `usage.tokens_per_second`, Fireworks' `perf_metrics.generation-duration` (or `server-processing-time` minus `server-time-to-first-token`), or the vLLM `: energy` comment's `duration_seconds`); falls back to the arrival-window estimate (first token to last of any kind) when no server timing is available. The estimate is omitted below 50 completion tokens, and for providers that count reasoning tokens without streaming them; provider scoring then uses `content_tps`, weighted by content tokens and applied only when at least 50 content tokens were observed
+- **content_tps** — content tokens per second, computed as `(content_tokens - 1) / elapsed` from the first content token to the last; omitted when fewer than 2 content tokens or the span is under 0.1s
+- **thinking_tps** — thinking tokens per second, computed as `(thinking_tokens - 1) / elapsed` from the first thinking token to the last; omitted when fewer than 2 thinking tokens or the span is under 0.1s
+- **total_tps** — completion tokens per second. Uses server-side timing when reported by the provider (in priority order: Groq's `usage.completion_time`, `usage.tokens_per_second`, Fireworks' `perf_metrics.generation-duration` (or `server-processing-time` minus `server-time-to-first-token`), or the vLLM `: energy` comment's `duration_seconds`); falls back to the arrival-window estimate `(completion_tokens - 1) / elapsed` (first token to last of any kind) when no server timing is available. The arrival estimate is omitted below 50 completion tokens, and for providers that count reasoning tokens without streaming them; provider scoring then uses `content_tps`, weighted by content tokens and applied only when at least 50 content tokens were observed. Server timing is only used when its decode window is at least 0.1s: the vLLM energy duration is total request time, so server or arrival TTFT is subtracted to get the decode window, and the Fireworks processing-time fallback uses `completion_tokens - 1` intervals. Provider-reported `tokens_per_second` values are discarded when their implied window (`completion_tokens / tokens_per_second`) is under 0.1s
 
 Responses API content deltas feed these stats, but reasoning deltas are not tracked by default. Set `RESPONSES_ENABLE_THINKING_TRACKING=1` to also track reasoning deltas and enable the TTFT timeout gate; without it, long reasoning-only Responses streams are not cut off by the first-token timeout.
 
@@ -358,7 +358,7 @@ In addition to per-request stats, a periodic TPS summary is logged every 5 secon
 [tps] glm-5/wafer tps=48.9 p50=47.2 p90=52.1 n=5 tokens=1240
 ```
 
-- **tps** — token-weighted aggregate TPS (`sum(tokens*tps)/sum(tokens)`); marked with `*` when only the median is available (no token counts)
+- **tps** — time-weighted aggregate TPS (`sum(tokens) / sum(tokens/tps)`), i.e. total tokens over total generation time; marked with `*` when only the median is available (no token counts)
 - **p50** / **p90** — median and 90th percentile of per-sample TPS, computed only from samples with ≥ 50 tokens
 - **n** — number of samples in the eval window
 - **tokens** — total tokens generated across all samples in the window

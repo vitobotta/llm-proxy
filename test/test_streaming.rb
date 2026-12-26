@@ -121,8 +121,18 @@ class TestStreaming < Minitest::Test
   end
 
   def test_compute_tps_normal
+    # 100 tokens from first to last span 99 inter-token intervals.
     result = Streaming.compute_tps(100, 0.0, 1.0)
-    assert_equal 100.0, result
+    assert_equal 99.0, result
+  end
+
+  def test_compute_tps_single_token_has_no_decode_interval
+    assert_nil Streaming.compute_tps(1, 0.0, 1.0)
+  end
+
+  def test_compute_tps_short_window_is_rejected
+    assert_nil Streaming.compute_tps(100, 0.0, 0.05), "windows below MIN_TPS_DURATION are timing noise"
+    assert_equal 990.0, Streaming.compute_tps(100, 0.0, Streaming::MIN_TPS_DURATION)
   end
 
   def test_compute_tps_zero_elapsed
@@ -474,13 +484,13 @@ class TestStreaming < Minitest::Test
     tracker = Streaming::TimerTracker.new
     tracker.record_thinking(1000.1)
     tracker.record_content(1000.2)
-    tracker.record_content(1000.3)
+    tracker.record_content(1000.25)
 
     usage = {"completion_tokens" => 10, "completion_tokens_details" => {"reasoning_tokens" => 3}}
     result = handler.build_stream_result("[test]", tracker, usage)
 
     assert_nil result[:total_tps], "total_tps should be nil for short generations without server-side timing"
-    assert result[:content_tps], "content_tps should still be computed for diagnostics"
+    assert_nil result[:content_tps], "content_tps should be nil for a short arrival window"
   end
 
   def test_build_stream_result_short_generation_with_server_tps
@@ -505,7 +515,7 @@ class TestStreaming < Minitest::Test
     result = handler.build_stream_result("[test]", tracker, usage)
 
     assert result[:total_tps], "total_tps should be computed for long generations via arrival window"
-    assert_equal 150.0, result[:total_tps]  # 60 / 0.4s
+    assert_equal 147.5, result[:total_tps]  # (60 - 1) / 0.4s
   end
 
   def test_parse_chunk_extracts_perf_metrics
@@ -541,8 +551,21 @@ class TestStreaming < Minitest::Test
 
   def test_extract_token_counts_server_duration_fallback
     usage = {"completion_tokens" => 100}
+    result = Streaming.extract_token_counts(usage, server_duration: 2.5, ttft: 0.5)
+    assert_equal 49.5, result[:server_tps], "99 decode intervals / (2.5 - 0.5)s decode window"
+    assert_equal :energy, result[:server_tps_source]
+  end
+
+  def test_extract_token_counts_server_duration_requires_ttft
+    usage = {"completion_tokens" => 100}
     result = Streaming.extract_token_counts(usage, server_duration: 2.5)
-    assert_equal 40.0, result[:server_tps], "server_tps should fall back to completion/server_duration"
+    assert_nil result[:server_tps], "total duration is not decode time without a TTFT to subtract"
+  end
+
+  def test_extract_token_counts_server_duration_rejects_short_decode_window
+    usage = {"completion_tokens" => 100}
+    result = Streaming.extract_token_counts(usage, server_duration: 0.302, ttft: 0.3)
+    assert_nil result[:server_tps], "0.002s decode window must not produce a huge TPS"
   end
 
   def test_consume_stream_extracts_server_duration
@@ -911,13 +934,28 @@ class TestStreaming < Minitest::Test
   end
 
   def test_compute_tps_integer_inputs_uses_float_division
-    assert_equal 27.5, Streaming.compute_tps(55, 0, 2)
+    assert_equal 27.0, Streaming.compute_tps(55, 0, 2)
   end
 
   def test_extract_token_counts_groq_integer_timing_uses_float_division
     usage = {"completion_tokens" => 55, "completion_time" => 2}
     result = Streaming.extract_token_counts(usage)
     assert_equal 27.5, result[:server_tps]
+  end
+
+  def test_extract_token_counts_rejects_short_groq_completion_window
+    usage = {"completion_tokens" => 10, "completion_time" => 0.02}
+    assert_nil Streaming.extract_token_counts(usage)[:server_tps]
+  end
+
+  def test_extract_token_counts_rejects_tokens_per_second_with_short_implied_window
+    usage = {"completion_tokens" => 10, "tokens_per_second" => 5000.0}
+    assert_nil Streaming.extract_token_counts(usage)[:server_tps]
+  end
+
+  def test_extract_token_counts_accepts_tokens_per_second_with_adequate_implied_window
+    usage = {"completion_tokens" => 10, "tokens_per_second" => 100.0}
+    assert_equal 100.0, Streaming.extract_token_counts(usage)[:server_tps]
   end
 
   def test_extract_token_counts_coerces_string_timing_fields
@@ -936,13 +974,19 @@ class TestStreaming < Minitest::Test
     usage = {"completion_tokens" => 100}
     perf = {"server-processing-time" => 2.3, "server-time-to-first-token" => 0.3}
     result = Streaming.extract_token_counts(usage, perf_metrics: perf)
-    assert_equal 50.0, result[:server_tps], "100 tokens / (2.3 - 0.3)s decode time"
+    assert_equal 49.5, result[:server_tps], "99 decode intervals / (2.3 - 0.3)s decode time"
     assert_equal 0.3, result[:server_ttft]
   end
 
+  def test_extract_token_counts_fireworks_processing_time_rejects_short_decode_window
+    usage = {"completion_tokens" => 100}
+    perf = {"server-processing-time" => 0.302, "server-time-to-first-token" => 0.3}
+    assert_nil Streaming.extract_token_counts(usage, perf_metrics: perf)[:server_tps]
+  end
+
   def test_extract_token_counts_energy_integer_duration_uses_float_division
-    usage = {"completion_tokens" => 55}
-    result = Streaming.extract_token_counts(usage, server_duration: 2)
+    usage = {"completion_tokens" => 56}
+    result = Streaming.extract_token_counts(usage, server_duration: 2, ttft: 0)
     assert_equal 27.5, result[:server_tps]
   end
 
@@ -958,7 +1002,7 @@ class TestStreaming < Minitest::Test
     result = handler.build_stream_result("[test-hidden]", tracker, usage)
 
     assert_nil result[:total_tps]
-    assert_equal 150.0, result[:content_tps], "60 observed content tokens / 0.4s"
+    assert_equal 147.5, result[:content_tps], "59 decode intervals / 0.4s"
   end
 
   def test_parse_chunk_detects_inline_think_tag
@@ -972,15 +1016,43 @@ class TestStreaming < Minitest::Test
 
   def test_build_stream_result_inline_think_uses_full_window
     tracker = Streaming::TimerTracker.new
-    response = MockResponse.new([
-      'data: {"choices":[{"delta":{"content":"\u003cthink\u003e\\n"}}]}' + "\n\n",
+    response = DelayedMockResponse.new([
+      'data: {"choices":[{"delta":{"content":"\u003cthink\u003e\n"}}]}' + "\n\n",
       'data: {"choices":[{"delta":{"content":"answer"}}]}' + "\n\n"
-    ])
+    ], delay: 0.15)
     Streaming.consume_stream(response, tracker: tracker)
     usage = {"completion_tokens" => 900, "completion_tokens_details" => {"reasoning_tokens" => 800}}
     result = BuildStreamResultHarness.new(tracker.first_token).build_stream_result("[t]", tracker, usage)
     assert result[:total_tps], "full-window TPS should be computed for inline thinking"
     assert_equal Streaming.compute_tps(900, tracker.first_token, tracker.last_any_token), result[:total_tps]
+  end
+
+  def test_build_stream_result_energy_uses_decode_window
+    handler = BuildStreamResultHarness.new(1000.0)
+    tracker = Streaming::TimerTracker.new
+    tracker.record_content(1000.5)
+    tracker.record_content(1001.0)
+
+    usage = {"completion_tokens" => 101}
+    result = handler.build_stream_result("[test-energy]", tracker, usage, server_duration: 2.5)
+
+    # arrival TTFT 0.5s -> decode window 2.0s; 100 intervals / 2.0s = 50.0.
+    assert_equal 50.0, result[:total_tps]
+  end
+
+  def test_build_stream_result_energy_hidden_reasoning_discards_inflated_tps
+    handler = BuildStreamResultHarness.new(1000.0)
+    tracker = Streaming::TimerTracker.new
+    tracker.record_content(1000.5)
+    tracker.record_content(1000.6)
+
+    # Reasoning tokens were counted but not streamed: arrival TTFT is the
+    # first content token, not the generation start, so the energy duration
+    # must not be normalized with it.
+    usage = {"completion_tokens" => 100, "completion_tokens_details" => {"reasoning_tokens" => 40}}
+    result = handler.build_stream_result("[test-energy-hidden]", tracker, usage, server_duration: 2.5)
+
+    assert_nil result[:total_tps]
   end
 
   def test_parse_chunk_reasoning_summary_is_not_content
@@ -1028,7 +1100,12 @@ class TestStreaming < Minitest::Test
 
   def test_extract_token_counts_fireworks_string_processing_time
     perf = {"server-processing-time" => "2.3", "server-time-to-first-token" => "0.3"}
-    assert_equal 50.0, Streaming.extract_token_counts({"completion_tokens" => 100}, perf_metrics: perf)[:server_tps]
+    assert_equal 49.5, Streaming.extract_token_counts({"completion_tokens" => 100}, perf_metrics: perf)[:server_tps]
+  end
+
+  def test_extract_token_counts_fireworks_rejects_short_generation_window
+    perf = {"generation-duration" => 0.02, "server-time-to-first-token" => 0.01}
+    assert_nil Streaming.extract_token_counts({"completion_tokens" => 100}, perf_metrics: perf)[:server_tps]
   end
 
   def test_parse_chunk_detects_text_starting_with_closing_brace
@@ -1069,6 +1146,20 @@ class MockResponse
 
   def read_body
     @chunks.each { |c| yield c }
+  end
+end
+
+class DelayedMockResponse < MockResponse
+  def initialize(chunks, delay:)
+    super(chunks)
+    @delay = delay
+  end
+
+  def read_body
+    @chunks.each_with_index do |c, i|
+      sleep @delay if i > 0
+      yield c
+    end
   end
 end
 
