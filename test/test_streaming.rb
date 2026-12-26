@@ -887,6 +887,178 @@ class TestStreaming < Minitest::Test
     assert cr.is_responses
     assert_equal({"output_tokens" => 3}, cr.usage, "null usage later in the chunk must not clobber a parsed hash")
   end
+
+  # --- metric accuracy regressions ---
+
+  def test_parse_chunk_ignores_empty_reasoning_fields
+    chunk = 'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"","thinking":"","reasoning":"","content":""}}]}' + "\n\n"
+    cr = Streaming.parse_chunk(chunk)
+    refute cr.has_thinking, "empty reasoning fields are not tokens and must not start TTFT"
+    refute cr.has_content
+  end
+
+  def test_parse_chunk_ignores_empty_tool_calls_array
+    chunk = 'data: {"choices":[{"delta":{"role":"assistant","content":"","tool_calls":[]}}]}' + "\n\n"
+    cr = Streaming.parse_chunk(chunk)
+    refute cr.has_tool_call, "an empty tool_calls array is not output"
+    refute cr.has_content, "an empty tool_calls array must not start TTFT"
+  end
+
+  def test_parse_chunk_detects_content_starting_with_closing_brace
+    chunk = 'data: {"choices":[{"delta":{"content":"}"}}]}' + "\n\n"
+    cr = Streaming.parse_chunk(chunk)
+    assert cr.has_content, "a code token like } is real output"
+  end
+
+  def test_compute_tps_integer_inputs_uses_float_division
+    assert_equal 27.5, Streaming.compute_tps(55, 0, 2)
+  end
+
+  def test_extract_token_counts_groq_integer_timing_uses_float_division
+    usage = {"completion_tokens" => 55, "completion_time" => 2}
+    result = Streaming.extract_token_counts(usage)
+    assert_equal 27.5, result[:server_tps]
+  end
+
+  def test_extract_token_counts_coerces_string_timing_fields
+    usage = {
+      "completion_tokens" => 100,
+      "completion_time" => "2.5",
+      "prompt_time" => "0.2",
+      "queue_time" => "0.05"
+    }
+    result = Streaming.extract_token_counts(usage)
+    assert_equal 40.0, result[:server_tps]
+    assert_equal 0.25, result[:server_ttft]
+  end
+
+  def test_extract_token_counts_fireworks_processing_time_fallback
+    usage = {"completion_tokens" => 100}
+    perf = {"server-processing-time" => 2.3, "server-time-to-first-token" => 0.3}
+    result = Streaming.extract_token_counts(usage, perf_metrics: perf)
+    assert_equal 50.0, result[:server_tps], "100 tokens / (2.3 - 0.3)s decode time"
+    assert_equal 0.3, result[:server_ttft]
+  end
+
+  def test_extract_token_counts_energy_integer_duration_uses_float_division
+    usage = {"completion_tokens" => 55}
+    result = Streaming.extract_token_counts(usage, server_duration: 2)
+    assert_equal 27.5, result[:server_tps]
+  end
+
+  def test_build_stream_result_hidden_reasoning_uses_observed_content_tps
+    handler = BuildStreamResultHarness.new(1000.0)
+    tracker = Streaming::TimerTracker.new
+    tracker.record_content(1000.1)
+    tracker.record_content(1000.5)
+
+    # 40 reasoning tokens were counted in usage but never streamed, so there
+    # is no total rate to measure; record_metrics scores content_tps instead.
+    usage = {"completion_tokens" => 100, "completion_tokens_details" => {"reasoning_tokens" => 40}}
+    result = handler.build_stream_result("[test-hidden]", tracker, usage)
+
+    assert_nil result[:total_tps]
+    assert_equal 150.0, result[:content_tps], "60 observed content tokens / 0.4s"
+  end
+
+  def test_parse_chunk_detects_inline_think_tag
+    ["<think>\\nplan", "\\n<think>", "\\u003cthink\\u003e"].each do |text|
+      cr = Streaming.parse_chunk('data: {"choices":[{"delta":{"content":"' + text + '"}}]}' + "\n\n")
+      assert cr.has_thinking, text
+      assert cr.has_content, text
+    end
+    refute Streaming.parse_chunk('data: {"choices":[{"delta":{"content":"I think so"}}]}' + "\n\n").has_thinking
+  end
+
+  def test_build_stream_result_inline_think_uses_full_window
+    tracker = Streaming::TimerTracker.new
+    response = MockResponse.new([
+      'data: {"choices":[{"delta":{"content":"\u003cthink\u003e\\n"}}]}' + "\n\n",
+      'data: {"choices":[{"delta":{"content":"answer"}}]}' + "\n\n"
+    ])
+    Streaming.consume_stream(response, tracker: tracker)
+    usage = {"completion_tokens" => 900, "completion_tokens_details" => {"reasoning_tokens" => 800}}
+    result = BuildStreamResultHarness.new(tracker.first_token).build_stream_result("[t]", tracker, usage)
+    assert result[:total_tps], "full-window TPS should be computed for inline thinking"
+    assert_equal Streaming.compute_tps(900, tracker.first_token, tracker.last_any_token), result[:total_tps]
+  end
+
+  def test_parse_chunk_reasoning_summary_is_not_content
+    [
+      {"type" => "response.reasoning_summary_text.done", "text" => "Plan"},
+      {"type" => "response.reasoning_summary_part.done", "part" => {"type" => "summary_text", "text" => "Plan"}}
+    ].each do |event|
+      cr = Streaming.parse_chunk("event: #{event["type"]}\ndata: #{event.to_json}\n\n")
+      refute cr.has_content, event["type"]
+      assert cr.responses_evidence
+    end
+  end
+
+  def test_parse_chunk_reasoning_summary_counts_as_thinking_when_tracked
+    previous = ENV["RESPONSES_ENABLE_THINKING_TRACKING"]
+    ENV["RESPONSES_ENABLE_THINKING_TRACKING"] = "1"
+    event = {"type" => "response.reasoning_summary_text.delta", "delta" => "Plan"}
+    cr = Streaming.parse_chunk("event: #{event["type"]}\ndata: #{event.to_json}\n\n")
+    assert cr.has_thinking
+    refute cr.has_content
+  ensure
+    ENV["RESPONSES_ENABLE_THINKING_TRACKING"] = previous
+  end
+
+  def test_extract_token_counts_derived_fireworks_time_needs_enough_tokens
+    perf = {"server-processing-time" => 0.302, "server-time-to-first-token" => 0.3}
+    assert_nil Streaming.extract_token_counts({"completion_tokens" => 1}, perf_metrics: perf)[:server_tps]
+  end
+
+  def test_parse_chunk_energy_string_duration
+    assert_equal 2.5, Streaming.parse_chunk(%(: energy {"duration_seconds": "2.5"}\n\n)).server_duration
+  end
+
+  def test_extract_token_counts_coerces_tokens_per_second_string
+    assert_equal 41.5, Streaming.extract_token_counts({"completion_tokens" => 10, "tokens_per_second" => "41.5"})[:server_tps]
+  end
+
+  def test_extract_token_counts_fireworks_generation_duration_integer_and_string
+    [2, "2"].each do |dur|
+      result = Streaming.extract_token_counts({"completion_tokens" => 55}, perf_metrics: {"generation-duration" => dur, "server-time-to-first-token" => "0.3"})
+      assert_equal 27.5, result[:server_tps]
+      assert_equal 0.3, result[:server_ttft]
+    end
+  end
+
+  def test_extract_token_counts_fireworks_string_processing_time
+    perf = {"server-processing-time" => "2.3", "server-time-to-first-token" => "0.3"}
+    assert_equal 50.0, Streaming.extract_token_counts({"completion_tokens" => 100}, perf_metrics: perf)[:server_tps]
+  end
+
+  def test_parse_chunk_detects_text_starting_with_closing_brace
+    assert Streaming.parse_chunk('data: {"choices":[{"text":"}"}]}' + "\n\n").has_content
+  end
+
+  def test_parse_chunk_completed_reasoning_payloads_are_not_content
+    {
+      "response.output_item.done" => {"item" => {"type" => "reasoning", "summary" => [{"type" => "summary_text", "text" => "Plan"}]}},
+      "response.content_part.done" => {"part" => {"type" => "reasoning_text", "text" => "Plan"}},
+      "response.reasoning_text.done" => {"text" => "Plan"},
+      "response.reasoning_summary_text.done" => {"text" => "Plan"}
+    }.each do |type, payload|
+      # The type can arrive in the payload or on the event: line only.
+      ["data: #{payload.merge("type" => type).to_json}\n\n", "event: #{type}\ndata: #{payload.to_json}\n\n"].each do |chunk|
+        cr = Streaming.parse_chunk(chunk)
+        refute cr.has_content, chunk
+        assert cr.responses_evidence, chunk
+      end
+    end
+  end
+
+  def test_parse_chunk_completed_reasoning_item_keeps_delta_and_answer
+    item = {"type" => "response.output_item.done", "item" => {"type" => "reasoning", "summary" => [{"type" => "summary_text", "text" => "Plan"}]}}
+    answer = {"type" => "response.output_text.delta", "delta" => "Hi"}
+    assert Streaming.parse_chunk("data: #{item.to_json}\n\n").has_responses_delta
+    assert Streaming.parse_chunk("data: #{item.to_json}\n\ndata: #{answer.to_json}\n\n").has_content
+    message = {"type" => "response.output_item.done", "item" => {"type" => "message", "content" => [{"type" => "output_text", "text" => "Hi"}]}}
+    assert Streaming.parse_chunk("data: #{message.to_json}\n\n").has_content
+  end
 end
 # --- Mock helpers ---
 

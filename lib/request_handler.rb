@@ -182,16 +182,21 @@ module RequestHandler
 
   def record_metrics(selector, provider, result)
     tps = result[:total_tps]
+    tokens = result[:completion_tokens]
     # Only fall back to content_tps when the generation is long enough that
-    # the arrival-window estimate is meaningful. For short generations
-    # (< MIN_ARRIVAL_TPS_TOKENS), total_tps is intentionally nil and
-    # content_tps is equally noisy — don't leak it to the scorer.
-    if tps.nil? && (result[:completion_tokens] || 0) >= Streaming::MIN_ARRIVAL_TPS_TOKENS
+    # the arrival-window estimate is meaningful. The minimum applies to the
+    # tokens actually measured (content_tps is computed from content tokens),
+    # so short answers with hidden reasoning cannot leak jitter to the scorer.
+    content_tokens = result[:content_tokens] || tokens
+    if tps.nil? && result[:content_tps] && content_tokens.to_i >= Streaming::MIN_ARRIVAL_TPS_TOKENS
       tps = result[:content_tps]
+      # content_tps is computed from content tokens, so weight the sample
+      # by content tokens.
+      tokens = content_tokens
     end
     if result[:ttft]
       selector.update_metrics(provider, result[:ttft], tps,
-        tokens: result[:completion_tokens])
+        tokens: tokens)
     end
   end
 

@@ -313,6 +313,53 @@ class ProbeProviderTest < Minitest::Test
       result = ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
       assert_in_delta 0.3, result[:ttft], 0.001, "server TTFT should win over arrival value"
       assert result[:tps] && result[:tps] > 0
+      assert_equal 50, result[:tokens], "probe result must carry completion tokens for weighted aggregation"
+    end
+  end
+
+  def test_probe_ttft_includes_connection_setup
+    http = Object.new
+    http.define_singleton_method(:started?) { false }
+    http.define_singleton_method(:start) { sleep 0.05 }
+    stream = lambda do |_http, _request, request_start, **|
+      {first_token_time: Process.clock_gettime(Process::CLOCK_MONOTONIC), usage_data: nil, request_start: request_start}
+    end
+    with_stubbed(HTTPSupport, :create_http, ->(*, **) { http }) do
+      with_stubbed(HTTPSupport, :checkin_http, ->(*) {}) do
+        with_stubbed(Streaming, :stream_response, stream) do
+          result = ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
+          assert_operator result[:ttft], :>=, 0.05
+        end
+      end
+    end
+  end
+
+  def test_launch_forwards_probe_token_counts_to_selector
+    provider = {"provider" => "p1", "model" => "m", "base_url" => "https://example.invalid/v1", "api_key" => "k"}
+    recorded = []
+    selector = Object.new
+    selector.define_singleton_method(:other_providers) { [provider] }
+    selector.define_singleton_method(:quota_paused?) { |_| false }
+    selector.define_singleton_method(:circuit_open?) { |_| false }
+    selector.define_singleton_method(:update_metrics) { |_pc, ttft, tps, tokens: nil| recorded << [ttft, tps, tokens] }
+    selector.define_singleton_method(:evaluate_and_select) { |*_a, **_k| }
+    selector.define_singleton_method(:probe_finished) {}
+
+    ProbeManager.singleton_class.class_eval do
+      alias_method :__orig_probe_provider_tokens, :probe_provider
+      define_method(:probe_provider) { |*_a, **_k| {ttft: 0.2, tps: 80.0, tokens: 60} }
+    end
+
+    thread = ProbeManager.launch(selector, "test-model", "chat/completions", {}, timeouts: {open: 1, read: 1, write: 1}, auto_switch: false, logger: @logger)
+    thread.join(5) or flunk("probe thread did not finish")
+
+    assert_equal [[0.2, 80.0, 60]], recorded
+  ensure
+    ProbeManager.singleton_class.class_eval do
+      if method_defined?(:__orig_probe_provider_tokens) || private_method_defined?(:__orig_probe_provider_tokens)
+        alias_method :probe_provider, :__orig_probe_provider_tokens
+        remove_method :__orig_probe_provider_tokens
+      end
     end
   end
 
@@ -433,6 +480,14 @@ class ProbeProviderTest < Minitest::Test
   end
 
   private
+
+  def with_stubbed(mod, name, impl)
+    original = mod.method(name)
+    mod.define_singleton_method(name, &impl)
+    yield
+  ensure
+    mod.define_singleton_method(name, original)
+  end
 
   def stub_streaming(stream_result, &block)
     http_mock = Object.new

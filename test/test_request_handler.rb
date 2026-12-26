@@ -671,12 +671,41 @@ class RecordMetricsTest < Minitest::Test
     assert_equal 60.0, selector.metrics_updates.first[:tps]
   end
 
+  def test_record_metrics_weights_content_tps_fallback_by_content_tokens
+    selector = FakeSelector.new
+    HandlerTestApp.new.record_metrics(selector, "openai", {ttft: 0.3, content_tps: 60.0, completion_tokens: 100, content_tokens: 70})
+    assert_equal 70, selector.metrics_updates.first[:tokens]
+  end
+
   def test_record_metrics_suppresses_content_tps_for_short_generations
     selector = FakeSelector.new
     HandlerTestApp.new.record_metrics(selector, "openai", {ttft: 0.3, content_tps: 200.0, completion_tokens: 10})
     assert_equal 1, selector.metrics_updates.size
     assert_nil selector.metrics_updates.first[:tps], "content_tps should not leak to scorer for short generations"
     assert_equal 10, selector.metrics_updates.first[:tokens]
+  end
+
+  def hidden_reasoning_sample(content_tokens:, window:)
+    app = HandlerTestApp.new
+    tracker = Streaming::TimerTracker.new
+    tracker.record_content(1000.1)
+    tracker.record_content(1000.1 + window)
+    usage = {"completion_tokens" => 3000 + content_tokens, "completion_tokens_details" => {"reasoning_tokens" => 3000}}
+    selector = FakeSelector.new
+    app.record_metrics(selector, "openai", app.build_stream_result("[t]", tracker, usage, request_start: 1000.0))
+    selector.metrics_updates.first
+  end
+
+  def test_hidden_reasoning_sample_is_weighted_by_content_tokens
+    sample = hidden_reasoning_sample(content_tokens: 60, window: 0.4)
+    assert_equal 150.0, sample[:tps]
+    assert_equal 60, sample[:tokens]
+  end
+
+  def test_hidden_reasoning_with_short_content_records_no_tps
+    sample = hidden_reasoning_sample(content_tokens: 6, window: 0.002)
+    assert_nil sample[:tps]
+    assert_equal 3006, sample[:tokens]
   end
 end
 

@@ -24,15 +24,25 @@ module Streaming
   end
 
   THINKING_PATTERNS = [
-    /(?:^|[^a-zA-Z_])"reasoning_content"\s*:\s*"/,
-    /(?:^|[^a-zA-Z_])"thinking"\s*:\s*"/,
-    /(?:^|[^a-zA-Z_])"reasoning"\s*:\s*"/
+    /(?:^|[^a-zA-Z_])"reasoning_content"\s*:\s*"[^"]/,
+    /(?:^|[^a-zA-Z_])"thinking"\s*:\s*"[^"]/,
+    /(?:^|[^a-zA-Z_])"reasoning"\s*:\s*"[^"]/,
+    # Providers such as MiniMax on Tencent TokenHub stream reasoning inline
+    # inside content as <think>...</think> while still reporting
+    # reasoning_tokens. Some JSON encoders escape "<" as \u003c.
+    /(?:^|[^a-zA-Z_])"(?:content|text)"\s*:\s*"(?:\s|\\[nrt])*(?:<|\\u003c)think/i
   ].freeze
   CONTENT_PATTERNS = [
-    /(?:^|[^a-zA-Z_])"content"\s*:\s*"[^"}]/,
-    /(?:^|[^a-zA-Z_])"text"\s*:\s*"[^"}]/
+    /(?:^|[^a-zA-Z_])"content"\s*:\s*"[^"]/,
+    /(?:^|[^a-zA-Z_])"text"\s*:\s*"[^"]/
   ].freeze
-  TOOL_CALL_PATTERN = /(?:^|[^a-zA-Z_])"tool_calls"\s*:\s*\[/
+  # Completed Responses events repeat the reasoning in a "text" field that
+  # CONTENT_PATTERNS would otherwise read as answer output.
+  REASONING_PAYLOAD_PATTERN = /"type"\s*:\s*"reasoning(?:_text)?"|(?:^event:\s*|"type"\s*:\s*")response\.reasoning_\w+\.done/
+  # Require at least one tool-call object inside the array: providers often
+  # include an empty `"tool_calls":[]` in role/finish deltas, which must not
+  # be mistaken for output tokens (it would otherwise set TTFT early).
+  TOOL_CALL_PATTERN = /(?:^|[^a-zA-Z_])"tool_calls"\s*:\s*\[\s*\{/
   USAGE_STRING = '"usage"'
   RESPONSES_PREFIX_STRING = '"response.'
   RESPONSES_EVENT_LINE_STRING = "event: response."
@@ -45,6 +55,7 @@ module Streaming
   # flush. Treat them as content/thinking deltas so a stream that only
   # emits them is not misdetected as empty.
   RESPONSES_DELTA_EVENT_TYPES = %w[response.output_text.done response.reasoning_text.done].freeze
+  RESPONSES_SUMMARY_EVENT_TYPES = %w[response.reasoning_summary_text.delta response.reasoning_summary_text.done].freeze
   # Containers whose `data:` payloads embed nested `content`/`text` fields
   # that the flat-line CONTENT_PATTERNS heuristics below would otherwise
   # misread as token output. When a chunk holds only containers (no real
@@ -53,6 +64,7 @@ module Streaming
   RESPONSES_CONTAINER_EVENT_TYPES = %w[
     response.created response.in_progress response.completed response.failed
     response.output_item.added response.output_item.done response.content_part.added
+    response.reasoning_summary_text.done response.reasoning_summary_part.done
   ].freeze
 
   ChunkResult = Struct.new(:usage, :has_thinking, :has_content, :has_tool_call, :perf_metrics, :server_duration, :is_responses, :has_responses_delta, :responses_evidence, :has_responses_terminal)
@@ -68,6 +80,14 @@ module Streaming
     if RESPONSES_RESPONSE_EVENT_TYPES.include?(type)
       result.has_responses_terminal = true
       return :terminal
+    end
+    # Reasoning summaries carry a "text" field that the flat-line content
+    # patterns would otherwise treat as answer output. They are thinking
+    # only when reasoning tracking is enabled; do not return :delta here
+    # because that would change the synthetic-termination logic.
+    if RESPONSES_SUMMARY_EVENT_TYPES.include?(type)
+      result.has_thinking = true if ENV["RESPONSES_ENABLE_THINKING_TRACKING"] == "1"
+      return
     end
     return unless RESPONSES_NOTIFY_EVENT_TYPES.include?(type) || RESPONSES_DELTA_EVENT_TYPES.include?(type)
     case type
@@ -134,8 +154,8 @@ module Streaming
         json_part = line.sub(ENERGY_PREFIX_RE, "").strip
         begin
           energy = JSON.parse(json_part)
-          duration = energy["duration_seconds"]
-          result.server_duration = duration if duration.is_a?(Numeric) && duration > 0
+          duration = coerce_number(energy["duration_seconds"])
+          result.server_duration = duration if duration && duration > 0
         rescue JSON::ParserError
           next
         end
@@ -210,7 +230,7 @@ module Streaming
       if chunk.match?(TOOL_CALL_PATTERN)
         result.has_tool_call = true
         result.has_content = true
-      else
+      elsif !chunk.match?(REASONING_PAYLOAD_PATTERN)
         result.has_content ||= CONTENT_PATTERNS.any? { |r| chunk.match?(r) }
       end
     end
@@ -241,52 +261,63 @@ module Streaming
     content = clamped ? 0 : raw_content
 
     # Server-side timing — matches provider dashboards when available.
+    # Timing fields are coerced like token counts (some providers send them
+    # as strings) and divisions always use floats: integer completion counts
+    # divided by an integer second value would otherwise truncate
+    # (e.g. 55 tokens / 2s => 27 instead of 27.5, 1 / 2 => 0).
     server_tps = nil
     server_ttft = nil
 
     # Groq: usage["completion_time"] (decode-only seconds) + prompt_time/queue_time.
     if completion && completion > 0
-      groq_completion_time = usage_data["completion_time"]
-      if groq_completion_time.is_a?(Numeric) && groq_completion_time > 0
-        server_tps = (completion / groq_completion_time).round(1)
+      groq_completion_time = coerce_number(usage_data["completion_time"])
+      if groq_completion_time && groq_completion_time > 0
+        server_tps = (completion.to_f / groq_completion_time).round(1)
       end
     end
 
-    groq_prompt_time = usage_data["prompt_time"]
-    groq_queue_time = usage_data["queue_time"]
-    if groq_prompt_time.is_a?(Numeric) && groq_queue_time.is_a?(Numeric)
-      server_ttft = (groq_prompt_time + groq_queue_time).round(3)
+    groq_prompt_time = coerce_number(usage_data["prompt_time"])
+    groq_queue_time = coerce_number(usage_data["queue_time"])
+    if groq_prompt_time && groq_queue_time
+      server_ttft = (groq_prompt_time.to_f + groq_queue_time).round(3)
     end
 
     # Generic: usage["tokens_per_second"] — decode-only rate reported by
     # DeepSeek, Kimi (Moonshot), and other vLLM-based/OpenAI-compatible providers.
     # This is the closest to what provider dashboards display.
     if server_tps.nil?
-      tps_field = usage_data["tokens_per_second"]
-      if tps_field.is_a?(Numeric) && tps_field > 0
-        server_tps = tps_field.round(1)
+      tps_field = coerce_number(usage_data["tokens_per_second"])
+      if tps_field && tps_field > 0
+        server_tps = tps_field.to_f.round(1)
       end
     end
 
     # Fireworks: perf_metrics["generation-duration"] + server-time-to-first-token.
-    if perf_metrics && server_tps.nil?
-      gen_dur = perf_metrics["generation-duration"]
-      if completion && completion > 0 && gen_dur.is_a?(Numeric) && gen_dur > 0
-        server_tps = (completion / gen_dur).round(1)
-      end
+    # Standard (non-dedicated) deployments only report server-processing-time
+    # (total request time), so derive generation time from it by subtracting
+    # the server TTFT when generation-duration is absent.
+    perf = perf_metrics.is_a?(Hash) ? perf_metrics : nil
+    fw_ttft = perf && coerce_number(perf["server-time-to-first-token"])
+    if server_ttft.nil? && fw_ttft && fw_ttft > 0
+      server_ttft = fw_ttft.to_f.round(3)
     end
 
-    if perf_metrics && server_ttft.nil?
-      fw_ttft = perf_metrics["server-time-to-first-token"]
-      server_ttft = fw_ttft.to_f.round(3) if fw_ttft.is_a?(Numeric) && fw_ttft > 0
+    if perf && server_tps.nil? && completion && completion > 0
+      gen_dur = coerce_number(perf["generation-duration"])
+      if !(gen_dur && gen_dur > 0) && completion >= MIN_ARRIVAL_TPS_TOKENS
+        proc_time = coerce_number(perf["server-processing-time"])
+        gen_dur = proc_time - fw_ttft if proc_time && fw_ttft && proc_time > fw_ttft
+      end
+      server_tps = (completion.to_f / gen_dur).round(1) if gen_dur && gen_dur > 0
     end
 
     # vLLM energy comment: server_duration is the total request time
     # (prefill + decode). Dividing completion_tokens by it gives a
     # total-time TPS — lower than decode-only but far more accurate than
     # the arrival-window estimate for short generations.
-    if server_tps.nil? && server_duration && completion && completion > 0
-      server_tps = (completion / server_duration).round(1)
+    if server_tps.nil? && completion && completion > 0
+      sd = coerce_number(server_duration)
+      server_tps = (completion.to_f / sd).round(1) if sd && sd > 0
     end
 
     {completion: completion, thinking: thinking, content: content, content_clamped: clamped,
@@ -296,7 +327,7 @@ module Streaming
   def self.compute_tps(token_count, first_time, last_time)
     return nil unless token_count && token_count > 0 && first_time && last_time
     elapsed = last_time - first_time
-    (elapsed > 0) ? (token_count / elapsed).round(1) : nil
+    (elapsed > 0) ? (token_count.to_f / elapsed).round(1) : nil
   end
 
   # Walks response.read_body, parsing each chunk and updating `tracker`
@@ -417,7 +448,12 @@ module Streaming
       total_tps = if tokens[:server_tps]
         tokens[:server_tps]
       elsif tokens[:completion] && tokens[:completion] >= MIN_ARRIVAL_TPS_TOKENS
-        Streaming.compute_tps(tokens[:completion], tracker.first_token, tracker.last_any_token)
+        # Reasoning tokens that were counted but never streamed leave no
+        # total rate to measure: total_tps stays nil and record_metrics
+        # scores content_tps instead.
+        unless tokens[:thinking].to_i > 0 && tracker.first_thinking.nil?
+          Streaming.compute_tps(tokens[:completion], tracker.first_token, tracker.last_any_token)
+        end
       end
       # Same for TTFT: server-side (queue + prefill) over arrival TTFT.
       ttft = tokens[:server_ttft] || ttft
