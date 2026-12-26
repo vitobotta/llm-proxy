@@ -698,7 +698,7 @@ class RecordMetricsTest < Minitest::Test
 
   def test_hidden_reasoning_sample_is_weighted_by_content_tokens
     sample = hidden_reasoning_sample(content_tokens: 60, window: 0.4)
-    assert_equal 150.0, sample[:tps]
+    assert_equal 147.5, sample[:tps]
     assert_equal 60, sample[:tokens]
   end
 

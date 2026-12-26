@@ -136,13 +136,22 @@ class TestProviderSelector < Minitest::Test
     assert_in_delta expected, score, 0.001
   end
 
-  def test_average_metrics_token_weighted_tps
-    # 100-token request at 50 tps + 1000-token request at 80 tps
-    # Weighted: (50*100 + 80*1000) / (100+1000) = 85000/1100 = 77.3
+  def test_average_metrics_time_weighted_tps
+    # 100-token request at 50 tps (2s) + 1000-token request at 80 tps (12.5s):
+    # total tokens / total time = 1100 / 14.5 = 75.86
     selector.update_metrics("prov_a", 1.0, 50.0, tokens: 100)
     selector.update_metrics("prov_a", 1.0, 80.0, tokens: 1000)
     avg = selector.send(:average_metrics, "prov_a")
-    assert_in_delta 77.3, avg[:avg_tps], 0.1
+    assert_in_delta 75.9, avg[:avg_tps], 0.1
+  end
+
+  def test_average_metrics_short_high_tps_burst_does_not_skew_tps
+    # 5-token burst at 5000 TPS (0.001s) must barely move a 1000-token
+    # request at 50 TPS (20s): 1005 tokens / 20.001s = 50.2 TPS.
+    selector.update_metrics("prov_a", 1.0, 5000.0, tokens: 5)
+    selector.update_metrics("prov_a", 1.0, 50.0, tokens: 1000)
+    avg = selector.send(:average_metrics, "prov_a")
+    assert_in_delta 50.2, avg[:avg_tps], 0.1
   end
 
   def test_average_metrics_falls_back_to_arithmetic_mean_without_tokens
@@ -455,15 +464,23 @@ class TestProviderSelector < Minitest::Test
     assert_nil selector.rolling_tps("prov_a", window: 60)
   end
 
-  def test_rolling_tps_token_weighted_aggregate
-    # Token-weighted mean of per-sample TPS: (100*100 + 200*200) / (100+200) = 166.67
+  def test_rolling_tps_time_weighted_aggregate
+    # Total tokens / total decode time: 300 tokens / (1s + 1s) = 150.0
     selector.update_metrics("prov_a", 1.0, 100.0, tokens: 100)
     selector.update_metrics("prov_a", 1.0, 200.0, tokens: 200)
     m = selector.rolling_tps("prov_a", window: 60)
     refute_nil m
     assert_equal 2, m[:n]
-    assert_in_delta 166.7, m[:aggregate], 0.1
+    assert_in_delta 150.0, m[:aggregate], 0.1
     assert_equal 300, m[:total_tokens]
+  end
+
+  def test_rolling_tps_ignores_zero_tps_sample
+    selector.update_metrics("prov_a", 1.0, 0.0, tokens: 10)
+    selector.update_metrics("prov_a", 1.0, 50.0, tokens: 100)
+    m = selector.rolling_tps("prov_a", window: 60)
+    refute_nil m
+    assert_in_delta 50.0, m[:aggregate], 0.1
   end
 
   def test_rolling_tps_aggregate_nil_without_tokens
@@ -539,14 +556,14 @@ class TestProviderSelector < Minitest::Test
     # median/p90 only from the 200+ token samples: [50.0, 60.0]
     assert_equal 50.0, m[:median]
     assert_equal 60.0, m[:p90]
-    # aggregate uses all token-bearing samples (token-weighted)
-    expected_agg = (500.0 * 10 + 50.0 * 200 + 60.0 * 300) / 510
+    # aggregate uses all token-bearing samples (time-weighted)
+    expected_agg = 510.0 / (10.0 / 500.0 + 200.0 / 50.0 + 300.0 / 60.0)
     assert_in_delta expected_agg, m[:aggregate], 0.1
   end
 
   def test_rolling_tps_all_samples_below_threshold
     # All samples below PERCENTILE_MIN_TOKENS — aggregate still computed
-    # (token-weighted), but median/p90 are nil.
+    # (time-weighted), but median/p90 are nil.
     selector.update_metrics("prov_a", 1.0, 500.0, tokens: 10)
     selector.update_metrics("prov_a", 1.0, 300.0, tokens: 20)
     m = selector.rolling_tps("prov_a", window: 60)
@@ -554,7 +571,7 @@ class TestProviderSelector < Minitest::Test
     assert_equal 2, m[:n]
     assert_nil m[:median]
     assert_nil m[:p90]
-    refute_nil m[:aggregate], "aggregate should still be computed from token-weighted mean"
+    refute_nil m[:aggregate], "aggregate should still be computed from time-weighted throughput"
   end
 
   def test_ordered_providers_cache_respects_auto_switch_flag

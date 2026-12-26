@@ -165,14 +165,16 @@ module ProbeManager
 
       # Prefer server-side TTFT (matches provider dashboards) when available;
       # fall back to the arrival-window estimate.
-      ttft = result[:first_token_time] ? (result[:first_token_time] - request_start).round(3) : Float::INFINITY
+      arrival_ttft = result[:first_token_time] ? (result[:first_token_time] - request_start).round(3) : Float::INFINITY
+      arrival_window = (result[:first_token_time] && result[:last_any_token_time]) ? (result[:last_any_token_time] - result[:first_token_time]).round(3) : nil
+      ttft = arrival_ttft
 
       unless result[:usage_data]
         logger.debug("[probe] #{pname}: usage_data absent (provider ignored stream_options)")
         return {ttft: ttft, tps: nil}
       end
 
-      tokens = Streaming.extract_token_counts(result[:usage_data], perf_metrics: result[:perf_metrics], server_duration: result[:server_duration])
+      tokens = Streaming.extract_token_counts(result[:usage_data], perf_metrics: result[:perf_metrics], server_duration: result[:server_duration], ttft: arrival_ttft.finite? ? arrival_ttft : nil, arrival_window: arrival_window, thinking_streamed: !result[:first_thinking_time].nil?)
       completion_tokens = tokens[:completion] || 0
 
       # Override arrival TTFT with server-side timing when the provider reports it.

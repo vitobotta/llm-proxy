@@ -4,12 +4,25 @@ require "json"
 
 module Streaming
   NEGATIVE_TOKEN_WARNED = {}
+  # Minimum elapsed time (seconds) over which a TPS estimate is trusted.
+  # Shorter windows are dominated by timing jitter, chunk batching and
+  # provider timing quantization, which produces unrealistically high rates
+  # from a handful of tokens.
+  MIN_TPS_DURATION = 0.1
   # Below this completion-token count, the arrival-window TPS fallback
-  # (total tokens / chunk-arrival span) is pure network jitter, not decode
-  # throughput. Suppress it so short requests don't feed noise into the
-  # provider scorer. Server-side timing is always used regardless of count.
+  # (observed tokens / chunk-arrival span) is mostly network jitter, not
+  # decode throughput. Suppress it so short requests don't feed noise into
+  # the provider scorer. Server-side timing is gated by MIN_TPS_DURATION,
+  # unless the server measured a large enough token count directly.
   MIN_ARRIVAL_TPS_TOKENS = 50
   NEGATIVE_TOKEN_LOCK = Mutex.new
+
+  # A server-reported duration carries no network jitter, so a short window
+  # is still trustworthy once the token count is large enough. Derived
+  # windows (subtracting two clocks) must clear MIN_TPS_DURATION outright.
+  def self.trusted_server_window?(tokens, seconds)
+    seconds && seconds > 0 && (seconds >= MIN_TPS_DURATION || tokens.to_i >= MIN_ARRIVAL_TPS_TOKENS)
+  end
 
   def self.reset_negative_token_warnings!
     NEGATIVE_TOKEN_LOCK.synchronize { NEGATIVE_TOKEN_WARNED.clear }
@@ -247,10 +260,10 @@ module Streaming
     value.include?(".") ? value.to_f : value.to_i
   end
 
-  def self.extract_token_counts(usage_data, perf_metrics: nil, server_duration: nil)
+  def self.extract_token_counts(usage_data, perf_metrics: nil, server_duration: nil, ttft: nil, arrival_window: nil, thinking_streamed: false)
     unless usage_data.is_a?(Hash)
       return {completion: nil, thinking: 0, content: nil, content_clamped: false,
-              server_tps: nil, server_ttft: nil}
+              server_tps: nil, server_ttft: nil, server_tps_source: nil}
     end
     completion = coerce_number(usage_data.dig("completion_tokens") || usage_data.dig("output_tokens"))
     thinking = coerce_number(usage_data.dig("completion_tokens_details", "reasoning_tokens") ||
@@ -267,12 +280,16 @@ module Streaming
     # (e.g. 55 tokens / 2s => 27 instead of 27.5, 1 / 2 => 0).
     server_tps = nil
     server_ttft = nil
+    server_tps_source = nil
 
     # Groq: usage["completion_time"] (decode-only seconds) + prompt_time/queue_time.
-    if completion && completion > 0
+    # Groq's own formula is output_tokens / completion_time. A server-reported
+    # window is trusted outright once the token count is large enough.
+    if completion && completion > 1
       groq_completion_time = coerce_number(usage_data["completion_time"])
-      if groq_completion_time && groq_completion_time > 0
+      if trusted_server_window?(completion, groq_completion_time)
         server_tps = (completion.to_f / groq_completion_time).round(1)
+        server_tps_source = :groq
       end
     end
 
@@ -284,50 +301,90 @@ module Streaming
 
     # Generic: usage["tokens_per_second"] — decode-only rate reported by
     # DeepSeek, Kimi (Moonshot), and other vLLM-based/OpenAI-compatible providers.
-    # This is the closest to what provider dashboards display.
-    if server_tps.nil?
+    # This is the closest to what provider dashboards display. Reject rates
+    # whose implied measurement window is too short for the token count.
+    if server_tps.nil? && completion && completion > 1
       tps_field = coerce_number(usage_data["tokens_per_second"])
-      if tps_field && tps_field > 0
+      if tps_field && tps_field > 0 && trusted_server_window?(completion, completion.to_f / tps_field)
         server_tps = tps_field.to_f.round(1)
+        server_tps_source = :tokens_per_second
       end
     end
 
     # Fireworks: perf_metrics["generation-duration"] + server-time-to-first-token.
     # Standard (non-dedicated) deployments only report server-processing-time
     # (total request time), so derive generation time from it by subtracting
-    # the server TTFT when generation-duration is absent.
+    # the server TTFT when generation-duration is absent. The derived window
+    # is after the first token, so it covers completion - 1 decode intervals.
     perf = perf_metrics.is_a?(Hash) ? perf_metrics : nil
     fw_ttft = perf && coerce_number(perf["server-time-to-first-token"])
     if server_ttft.nil? && fw_ttft && fw_ttft > 0
       server_ttft = fw_ttft.to_f.round(3)
     end
 
-    if perf && server_tps.nil? && completion && completion > 0
+    if perf && server_tps.nil? && completion && completion > 1
       gen_dur = coerce_number(perf["generation-duration"])
-      if !(gen_dur && gen_dur > 0) && completion >= MIN_ARRIVAL_TPS_TOKENS
+      if gen_dur && gen_dur > 0
+        if trusted_server_window?(completion, gen_dur)
+          server_tps = (completion.to_f / gen_dur).round(1)
+          server_tps_source = :fireworks
+        end
+      elsif completion >= MIN_ARRIVAL_TPS_TOKENS
         proc_time = coerce_number(perf["server-processing-time"])
-        gen_dur = proc_time - fw_ttft if proc_time && fw_ttft && proc_time > fw_ttft
+        decode_dur = proc_time - fw_ttft if proc_time && fw_ttft && proc_time > fw_ttft
+        if decode_dur && decode_dur >= MIN_TPS_DURATION
+          server_tps = ((completion - 1).to_f / decode_dur).round(1)
+          server_tps_source = :fireworks
+        end
       end
-      server_tps = (completion.to_f / gen_dur).round(1) if gen_dur && gen_dur > 0
     end
 
     # vLLM energy comment: server_duration is the total request time
-    # (prefill + decode). Dividing completion_tokens by it gives a
-    # total-time TPS — lower than decode-only but far more accurate than
-    # the arrival-window estimate for short generations.
-    if server_tps.nil? && completion && completion > 0
+    # (prefill + decode). With an arrival TTFT, short replies can arrive in a
+    # few network writes, so their observed span misses decode time; hidden
+    # reasoning that is only counted in usage has the same problem. Both use
+    # completion / sd, which covers every completion token and can only come
+    # out low. Otherwise derive a decode window: subtract a server-reported
+    # TTFT directly, and for an arrival TTFT never shrink the window below the
+    # token span actually observed (the arrival clock also includes connection
+    # setup and round-trip time).
+    if server_tps.nil? && completion && completion > 1
       sd = coerce_number(server_duration)
-      server_tps = (completion.to_f / sd).round(1) if sd && sd > 0
+      if sd && sd > 0
+        if server_ttft.nil? && (completion < MIN_ARRIVAL_TPS_TOKENS || (thinking.to_i > 0 && !thinking_streamed))
+          if trusted_server_window?(completion, sd)
+            server_tps = (completion.to_f / sd).round(1)
+            server_tps_source = :energy
+          end
+        else
+          arrival_ttft = coerce_number(ttft)
+          arrival = coerce_number(arrival_window)
+          decode_dur = if server_ttft
+            sd - server_ttft
+          elsif arrival_ttft
+            [sd - arrival_ttft, arrival || 0].max
+          end
+          if decode_dur && decode_dur >= MIN_TPS_DURATION
+            server_tps = ((completion - 1).to_f / decode_dur).round(1)
+            server_tps_source = :energy
+          end
+        end
+      end
     end
 
     {completion: completion, thinking: thinking, content: content, content_clamped: clamped,
-     server_tps: server_tps, server_ttft: server_ttft}
+     server_tps: server_tps, server_ttft: server_ttft, server_tps_source: server_tps_source}
   end
 
+  # Decode throughput from token arrival timestamps. N tokens observed from
+  # first to last span N - 1 inter-token intervals, so the rate is
+  # (N - 1) / elapsed. One token has no decode interval, and spans below
+  # MIN_TPS_DURATION are rejected as timing noise.
   def self.compute_tps(token_count, first_time, last_time)
-    return nil unless token_count && token_count > 0 && first_time && last_time
+    return nil unless token_count && token_count > 1 && first_time && last_time
     elapsed = last_time - first_time
-    (elapsed > 0) ? (token_count.to_f / elapsed).round(1) : nil
+    return nil unless elapsed >= MIN_TPS_DURATION
+    ((token_count - 1).to_f / elapsed).round(1)
   end
 
   # Walks response.read_body, parsing each chunk and updating `tracker`
@@ -434,10 +491,12 @@ module Streaming
 
   def build_stream_result(log_prefix, tracker, usage_data, perf_metrics: nil, server_duration: nil, request_start: nil)
     request_start ||= @request_start
-    ttft = tracker.first_token ? (tracker.first_token - request_start).round(3) : nil
+    arrival_ttft = tracker.first_token ? (tracker.first_token - request_start).round(3) : nil
+    arrival_window = (tracker.first_token && tracker.last_any_token) ? (tracker.last_any_token - tracker.first_token).round(3) : nil
+    ttft = arrival_ttft
 
     if usage_data.is_a?(Hash)
-      tokens = Streaming.extract_token_counts(usage_data, perf_metrics: perf_metrics, server_duration: server_duration)
+      tokens = Streaming.extract_token_counts(usage_data, perf_metrics: perf_metrics, server_duration: server_duration, ttft: arrival_ttft, arrival_window: arrival_window, thinking_streamed: !tracker.first_thinking.nil?)
       if tokens[:content_clamped] && Streaming.note_negative_content_once(log_prefix)
         settings.logger.warn("#{log_prefix} provider reported reasoning_tokens (#{tokens[:thinking]}) > completion_tokens (#{tokens[:completion]}); clamping content to 0. This indicates a bug at the provider — please verify their usage accounting.")
       end
