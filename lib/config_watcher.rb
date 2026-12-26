@@ -50,11 +50,13 @@ module ConfigWatcher
     @logger.info("ConfigWatcher started (polling every #{poll_interval}s, SIGUSR1 to force reload)")
   end
 
-  # Sleeps up to `seconds`, waking early to notice a pending SIGUSR1 flag.
+  # Sleeps up to `seconds`, waking early for a pending SIGUSR1 flag or a
+  # shutdown request (stop! joins this thread, so a long poll interval must
+  # not delay graceful shutdown and state persistence).
   def self.sleep_interruptible(seconds)
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
     while (remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)) > 0
-      break if @usr1_requested
+      break if @usr1_requested || !@running
       sleep([remaining, 0.1].min)
     end
   end
@@ -102,6 +104,10 @@ module ConfigWatcher
         @expected_hash = nil
         return
       end
+      # Clear a stale expectation: a write whose content didn't match must not
+      # leave a suppression hash around that could later swallow a genuine
+      # change back to that content.
+      @expected_hash = nil
     end
 
     @last_hash = current_hash

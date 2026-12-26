@@ -10,5 +10,8 @@ services:
       - ./data:/app/data
     restart: unless-stopped
     environment:
-      - RACK_ENV=development
+      # Development keeps the proxy usable without auth.token. For any exposed
+      # deployment set RACK_ENV=production — the proxy then refuses to boot
+      # without a configured auth.token.
+      - RACK_ENV=${RACK_ENV:-development}
       - CONFIG_FILE=/app/config/config.yaml

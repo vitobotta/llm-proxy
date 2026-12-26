@@ -4,7 +4,12 @@
 # Override Puma's default 10s write timeout — LLM streaming responses can take
 # minutes, and clients may briefly pause reading. The default causes
 # "Socket timeout writing data" errors on long-lived streaming connections.
-Puma::Const::WRITE_TIMEOUT = 300 unless Puma::Const::WRITE_TIMEOUT >= 300
+# Re-registering the constant (instead of a guarded assignment) avoids Ruby's
+# "already initialized constant" warning on every boot.
+unless Puma::Const.const_defined?(:WRITE_TIMEOUT, false) && Puma::Const::WRITE_TIMEOUT >= 300
+  Puma::Const.send(:remove_const, :WRITE_TIMEOUT) if Puma::Const.const_defined?(:WRITE_TIMEOUT, false)
+  Puma::Const.const_set(:WRITE_TIMEOUT, 300)
+end
 
 # Keep-alive timeout — LLM streaming connections stay open much longer than
 # typical web requests. Default is 20s which kills slow streaming responses.

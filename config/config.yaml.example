@@ -141,9 +141,23 @@ logging:
 limits:
   max_request_body: 10485760  # Max incoming request body size in bytes (default: 10MB)
 
-# Optional authentication for incoming requests
-# auth:
-#   token: "your-secret-token"   # Clients must send Authorization: Bearer <token>
+# Authentication for incoming requests.
+# auth.token is required in production (the proxy refuses to boot without it,
+# or with a placeholder or a token shorter than 16 characters).
+# Generate a strong token with: openssl rand -hex 32
+# Clients must send `Authorization: Bearer <token>`.
+auth:
+  token: "change-me-generate-a-random-token"
+  # Optional separate token gating only /metrics (falls back to auth.token):
+  # metrics_token: "change-me-generate-a-separate-token"
+
+# Unauthenticated-mode host guard (used when auth.token is unset).
+# Requests whose raw Host header is not localhost, *.localhost, an IP literal, or listed
+# here are rejected with 403 so a web page can't reach a local proxy through
+# DNS rebinding. Add custom hostnames (Tailscale MagicDNS, custom DNS) here.
+# server:
+#   allowed_hosts:
+#     - "mybox.tailnet.ts.net"
 
 # Performance tracking (disable for zero-overhead passthrough)
 tracking:
@@ -155,8 +169,10 @@ performance:
   probing_enabled: true       # Set false to disable background probing; always use primary with fallback on failure
   auto_switch: true           # Auto-switch to best provider after probe (only when probing_enabled)
   probe_interval: 3           # Run background probe every N requests (only when probing_enabled)
+  # probe_max_per_minute: 60  # Optional cap on probe launches across all models (omit/0 = unlimited)
+  # sample_window: 180        # Seconds of TTFT/TPS samples kept for scoring (default: 180)
   config_poll_interval: 2     # Seconds between config.yaml change checks (set 0 to disable hot-reload)
-  quota_pause_default_seconds: 60  # Seconds to pause a provider after quota exhaustion when no reset time is available
+  quota_pause_default_seconds: 60  # Seconds to pause a provider after quota exhaustion when no reset time is available (must be a positive number)
 
 
 # Periodic TPS logging (background thread, not per-request)

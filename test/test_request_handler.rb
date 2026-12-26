@@ -189,7 +189,8 @@ class HandlerTestApp
     Struct.new(:logger, :max_attempts, :backoff_base, :max_rounds).new(logger, 2, 0, 3)
   end
 
-  def sleep(_); end
+  def sleep(_)
+  end
 end
 
 class FakeSelector
@@ -252,6 +253,36 @@ class WithAutoSelectTest < Minitest::Test
       tracking_enabled: true,
       quota_pause_default_seconds: 60
     })
+  end
+
+  def test_with_auto_select_skips_inter_round_backoff_past_deadline
+    @selector._providers = [
+      {"provider" => "openai", "model" => "gpt-4", "base_url" => "https://api.openai.com/v1", "api_key" => "k"},
+      {"provider" => "anthropic", "model" => "claude", "base_url" => "https://api.anthropic.com/v1", "api_key" => "k"}
+    ]
+    slept = []
+    @app.define_singleton_method(:sleep) { |d| slept << d }
+    @app.define_singleton_method(:settings) do
+      logger = Object.new
+      logger.define_singleton_method(:info) { |m| }
+      logger.define_singleton_method(:warn) { |m| }
+      logger.define_singleton_method(:error) { |m| }
+      logger.define_singleton_method(:debug) { |m| }
+      Struct.new(:logger, :max_attempts, :backoff_base, :max_rounds).new(logger, 1, 10_000, 2)
+    end
+    calls = 0
+    result = @app.with_auto_select(
+      model: @model_entry, model_name: "test-model", path: "/chat/completions", body: {}, headers: {}
+    ) do |_provider, _path, _body, _p_model, _headers, _log_prefix, _remaining|
+      calls += 1
+      {success: false, error: "boom", status: 500}
+    end
+
+    assert_equal 2, calls, "round 2 must not run when backoff would exceed the request deadline"
+    assert_empty slept, "must not sleep past the request deadline"
+    refute result[:success]
+    assert result[:error].include?("request deadline exceeded"), result[:error]
+    assert result[:detail][:deadline_hit]
   end
 
   def test_with_auto_select_success_on_first_provider
@@ -584,7 +615,6 @@ class RoundLoopTest < Minitest::Test
     assert result[:success], "single provider should retry across all rounds even with circuit open"
     assert_equal 3, call_count, "should make 3 attempts (1 per round × 3 rounds), not abort after round 1"
   end
-
 end
 
 class ForwardChunkTest < Minitest::Test
@@ -771,10 +801,22 @@ end
 class StreamCorruptionGuardTest < Minitest::Test
   class MockHTTP
     attr_accessor :started, :response
-    def initialize; @started = false; end
-    def start; @started = true; end
-    def started?; @started; end
-    def finish; @started = false; end
+    def initialize
+      @started = false
+    end
+
+    def start
+      @started = true
+    end
+
+    def started?
+      @started
+    end
+
+    def finish
+      @started = false
+    end
+
     def request(_req)
       yield(@response || MockSuccessResponse.new)
     end
@@ -784,12 +826,19 @@ class StreamCorruptionGuardTest < Minitest::Test
     def initialize
       super("1.1", "200", "OK")
     end
+
     def read_body
       yield "data: hello\n\n"
       raise EOFError, "connection reset mid-stream"
     end
-    def [](key); nil; end
-    def body; ""; end
+
+    def [](key)
+      nil
+    end
+
+    def body
+      ""
+    end
   end
 
   def setup
@@ -827,7 +876,6 @@ class StreamCorruptionGuardTest < Minitest::Test
   end
 
   def test_mid_stream_error_after_data_sent_does_not_retry
-    call_count = 0
     chunks_sent = []
 
     mock_http = MockHTTP.new
@@ -861,13 +909,22 @@ class StreamCorruptionGuardTest < Minitest::Test
   # ClientDisconnected — NOT be converted to StreamPartiallySent. This is
   # the key distinction: client-side vs upstream-side errors.
   class ClientGoneResponse < Net::HTTPSuccess
-    def initialize; super("1.1", "200", "OK"); end
+    def initialize
+      super("1.1", "200", "OK")
+    end
+
     def read_body
       yield "data: hello\n\n"
       yield "data: more\n\n"
     end
-    def [](key); nil; end
-    def body; ""; end
+
+    def [](key)
+      nil
+    end
+
+    def body
+      ""
+    end
   end
 
   def test_client_disconnect_stays_client_disconnected_not_upstream
@@ -948,35 +1005,96 @@ end
 class TTFTTimeoutTest < Minitest::Test
   class TTFTMockHTTP
     attr_accessor :started, :read_timeout
-    def initialize; @started = false; @read_timeout = 300; @closed = false; end
-    def start; @started = true; end
-    def started?; @started; end
-    def finish; @started = false; end
-    def close; @closed = true; end
-    def closed?; @closed; end
-    def request(_req); yield @response; end
+    def initialize
+      @started = false
+      @read_timeout = 300
+      @closed = false
+    end
+
+    def start
+      @started = true
+    end
+
+    def started?
+      @started
+    end
+
+    def finish
+      @started = false
+      @closed = true
+    end
+
+    def closed?
+      @closed
+    end
+
+    def request(_req)
+      yield @response
+    end
     attr_accessor :response
   end
 
+  class RetryAfterErrorResponse
+    attr_reader :code, :body
+
+    def initialize(code: "503", body: "busy", retry_after: "3600")
+      @code = code
+      @body = body
+      @retry_after = retry_after
+    end
+
+    def read_body
+      yield @body
+    end
+
+    def [](key)
+      (key.downcase == "retry-after") ? @retry_after : nil
+    end
+
+    def is_a?(_klass)
+      false
+    end
+  end
+
   class TTFTPingResponse < Net::HTTPSuccess
-    def initialize; super("1.1", "200", "OK"); end
+    def initialize
+      super("1.1", "200", "OK")
+    end
+
     def read_body
       yield ": ping\n\n"
       yield "data: [DONE]\n\n"
     end
-    def [](_key); nil; end
-    def body; ""; end
+
+    def [](_key)
+      nil
+    end
+
+    def body
+      ""
+    end
   end
+
   class TTFTSlowPingResponse < Net::HTTPSuccess
-    def initialize; super("1.1", "200", "OK"); end
+    def initialize
+      super("1.1", "200", "OK")
+    end
+
     def read_body
       sleep 0.1
       yield ": ping\n\n"
       yield "data: [DONE]\n\n"
     end
-    def [](_key); nil; end
-    def body; ""; end
+
+    def [](_key)
+      nil
+    end
+
+    def body
+      ""
+    end
   end
+
   class TTFTBlockingResponse < Net::HTTPSuccess
     attr_reader :interrupted
     def initialize(http_ref)
@@ -984,6 +1102,7 @@ class TTFTTimeoutTest < Minitest::Test
       @http_ref = http_ref
       @interrupted = false
     end
+
     def read_body
       # Simulate a provider that sends nothing — block until the TTFT
       # timer closes the http connection.
@@ -994,18 +1113,33 @@ class TTFTTimeoutTest < Minitest::Test
       @interrupted = true
       raise IOError, "closed stream"
     end
-    def [](_key); nil; end
-    def body; ""; end
+
+    def [](_key)
+      nil
+    end
+
+    def body
+      ""
+    end
   end
 
   class TTFTContentResponse < Net::HTTPSuccess
-    def initialize; super("1.1", "200", "OK"); end
+    def initialize
+      super("1.1", "200", "OK")
+    end
+
     def read_body
       yield "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"
       yield "data: [DONE]\n\n"
     end
-    def [](_key); nil; end
-    def body; ""; end
+
+    def [](_key)
+      nil
+    end
+
+    def body
+      ""
+    end
   end
 
   def setup
@@ -1180,6 +1314,41 @@ class TTFTTimeoutTest < Minitest::Test
     assert result[:error].include?("TTFT"), "error should mention TTFT: #{result[:error]}"
   end
 
+  def test_try_single_request_retry_after_beyond_deadline_does_not_sleep
+    slept = []
+    @app.define_singleton_method(:sleep) { |d| slept << d }
+    mock_http!(RetryAfterErrorResponse.new)
+
+    result = @app.try_single_request(
+      {"base_url" => "https://upstream.example.com/v1", "api_key" => "k"},
+      "/chat/completions", {}, "m", {},
+      log_prefix: "[test]", deadline_remaining: 5
+    )
+
+    refute result[:success]
+    assert_equal "retry_after", result[:quota_pause_reason]
+    assert result[:quota_pause_until]
+    assert_empty slept, "Retry-After beyond deadline must not sleep"
+  end
+
+  def test_try_stream_retry_after_beyond_deadline_does_not_sleep
+    slept = []
+    @app.define_singleton_method(:sleep) { |d| slept << d }
+    mock_http!(RetryAfterErrorResponse.new)
+    out = []
+
+    result = @app.try_stream(
+      {"base_url" => "https://upstream.example.com/v1", "api_key" => "k"},
+      "/chat/completions", {}, "m", {},
+      out: out, log_prefix: "[test]", deadline_remaining: 5
+    )
+
+    refute result[:success]
+    assert_equal "retry_after", result[:quota_pause_reason]
+    assert result[:quota_pause_until]
+    assert_empty slept, "Retry-After beyond deadline must not sleep"
+  end
+
   def test_try_stream_per_model_ttft_override_widens_gate
     # Global ttft is 0.05 and the slow ping sleeps 0.1 — the global gate
     # would fire. The per-model override (5s) must win.
@@ -1225,5 +1394,28 @@ class TTFTTimeoutTest < Minitest::Test
 
     refute result[:success], "model without ttft_timeout should fall back to the global default"
     assert result[:error].include?("TTFT"), "error should mention TTFT: #{result[:error]}"
+  end
+
+  def test_failure_summary_maps_provider_auth_failures_to_502
+    helper = TestRequestHandler::FakeHelper.new
+
+    summary_401 = helper.build_failure_summary([{provider: "openai", status: 401, reason: "auth_error"}], false)
+    assert_equal 502, summary_401[:status],
+      "provider-side 401 must not look like the client's own token was rejected"
+
+    summary_403 = helper.build_failure_summary([{provider: "openai", status: 403, reason: "auth_error"}], false)
+    assert_equal 502, summary_403[:status]
+  end
+
+  def test_failure_summary_preserves_client_error_status
+    helper = TestRequestHandler::FakeHelper.new
+    summary = helper.build_failure_summary([{provider: "openai", status: 400, reason: "client_error"}], false)
+    assert_equal 400, summary[:status]
+  end
+
+  def test_failure_summary_preserves_server_error_status
+    helper = TestRequestHandler::FakeHelper.new
+    summary = helper.build_failure_summary([{provider: "openai", status: 503, reason: "server_error"}], false)
+    assert_equal 503, summary[:status]
   end
 end

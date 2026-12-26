@@ -9,6 +9,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -22,10 +23,11 @@ jobs:
         run: bundle exec standardrb
 
       - name: Run tests
-        run: bundle exec ruby -I. -e 'Dir["test/test_*.rb"].each { |f| load f }'
+        run: bundle exec ruby -I. test/run_all.rb
 
   docker-build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -44,7 +46,22 @@ jobs:
       - name: Smoke test container
         run: |
           cp config/config.yaml.example config/config.yaml
+          # Production refuses the shipped placeholder token, so prove that
+          # first, then write a real secret into the copied config.
+          set +e
+          timeout 60 docker run --rm -e RACK_ENV=production \
+            -v "$PWD/config:/app/config" llm-proxy:ci > /tmp/placeholder-check.log 2>&1
+          status=$?
+          set -e
+          if [ "$status" -ne 78 ]; then
+            cat /tmp/placeholder-check.log
+            echo "placeholder auth.token must be refused with exit 78 in production (got $status)"
+            exit 1
+          fi
+          BEARER="$(openssl rand -hex 32)"
+          sed -i "s|change-me-generate-a-random-token|$BEARER|" config/config.yaml
           docker run --rm -d --name llm-proxy-ci \
+            -e RACK_ENV=production \
             -v "$PWD/config:/app/config" \
             -p 4567:4567 \
             llm-proxy:ci
@@ -57,6 +74,8 @@ jobs:
             sleep 1
           done
           curl -sf http://localhost:4567/health > /dev/null
-          curl -sf http://localhost:4567/v1/models > /dev/null
-          curl -sf http://localhost:4567/metrics > /dev/null
+          # Auth must be enforced: unauthenticated /v1/models is rejected
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:4567/v1/models)" = "401"
+          curl -sf -H "Authorization: Bearer $BEARER" http://localhost:4567/v1/models > /dev/null
+          curl -sf -H "Authorization: Bearer $BEARER" http://localhost:4567/metrics > /dev/null
           docker stop llm-proxy-ci

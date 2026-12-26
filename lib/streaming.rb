@@ -119,9 +119,10 @@ module Streaming
 
   PERF_METRICS_STRING = '"perf_metrics"'
   ENERGY_COMMENT_PREFIX = ": energy"
+  ENERGY_PREFIX_RE = /\A#{Regexp.escape(ENERGY_COMMENT_PREFIX)}\s*/
 
   def self.parse_chunk(chunk)
-    result = ChunkResult.new(nil, false, false, false, nil, nil, false, false, nil, false)
+    result = ChunkResult.new(nil, false, false, false, nil, nil, false, false, false, false)
 
     # vLLM energy comment line: ": energy {"duration_seconds": 1.234, ...}"
     # This is an SSE comment line (not a data: line) that contains the
@@ -130,7 +131,7 @@ module Streaming
     if chunk.include?(ENERGY_COMMENT_PREFIX)
       chunk.split("\n").each do |line|
         next unless line.start_with?(ENERGY_COMMENT_PREFIX)
-        json_part = line.sub(/\A#{Regexp.escape(ENERGY_COMMENT_PREFIX)}\s*/, "").strip
+        json_part = line.sub(ENERGY_PREFIX_RE, "").strip
         begin
           energy = JSON.parse(json_part)
           duration = energy["duration_seconds"]
@@ -163,7 +164,11 @@ module Streaming
             # providers place it top-level. Accept both. `is_responses` is
             # usage-tied: a terminal event without a usage block is not
             # treated as Responses-evidence by the synthetic-event logic.
-            usage = data["usage"].is_a?(Hash) ? data["usage"] : (data["response"].is_a?(Hash) ? data["response"]["usage"] : nil)
+            usage = if data["usage"].is_a?(Hash)
+              data["usage"]
+            else
+              (data["response"].is_a?(Hash) ? data["response"]["usage"] : nil)
+            end
             if usage.is_a?(Hash)
               result.usage = usage
               result.is_responses = true
@@ -210,10 +215,8 @@ module Streaming
       end
     end
 
-
     result
   end
-
 
   # Coerces provider-supplied usage fields to numbers. Some providers send
   # token counts as strings ("completion_tokens": "42"); anything that is
@@ -303,7 +306,7 @@ module Streaming
   # client, accumulate it, or do nothing.
   #
   # When ttft_timeout is set and http is provided, a background timer thread
-  # closes the http connection after ttft_timeout seconds if no first token
+  # finishes the http connection after ttft_timeout seconds if no first token
   # (thinking or content) has arrived. This proactively breaks read_body out
   # of its blocking wait — the application-level check alone can only fire
   # when a chunk arrives, which never happens if the provider sends nothing.
@@ -322,11 +325,12 @@ module Streaming
 
     if ttft_timeout && http
       ttft_timer = Thread.new do
+        Thread.current.report_on_exception = false
         sleep(ttft_timeout)
         ttft_lock.synchronize { ttft_fired = true }
-        http.close
-      rescue => e
-        # Thread killed or http already closed — timer cancelled, no-op
+        http.finish
+      rescue IOError
+        # Thread killed or connection already closed — timer cancelled, no-op
       end
     end
 
@@ -348,8 +352,8 @@ module Streaming
         end
         yield(chunk, cr, now) if block_given?
       end
-    rescue IOError, EOFError
-      if ttft_lock.synchronize { ttft_fired }
+    rescue IOError # includes EOFError; raised when the ttft timer finishes the connection
+      if ttft_lock.synchronize { ttft_fired } && tracker.first_token.nil?
         raise HTTPSupport::TTFTTimeoutError, "No first token within #{ttft_timeout}s"
       else
         raise
@@ -397,11 +401,6 @@ module Streaming
     end
   end
 
-  def track_chunk!(chunk_result, now, tracker)
-    tracker.record_thinking(now) if chunk_result.has_thinking
-    tracker.record_content(now) if chunk_result.has_content
-  end
-
   def build_stream_result(log_prefix, tracker, usage_data, perf_metrics: nil, server_duration: nil, request_start: nil)
     request_start ||= @request_start
     ttft = tracker.first_token ? (tracker.first_token - request_start).round(3) : nil
@@ -415,12 +414,10 @@ module Streaming
       thinking_tps = Streaming.compute_tps(tokens[:thinking], tracker.first_thinking, tracker.last_thinking)
       # Prefer server-side generation timing (matches provider dashboards) when
       # the provider reports it; fall back to the arrival-window estimate.
-      if tokens[:server_tps]
-        total_tps = tokens[:server_tps]
+      total_tps = if tokens[:server_tps]
+        tokens[:server_tps]
       elsif tokens[:completion] && tokens[:completion] >= MIN_ARRIVAL_TPS_TOKENS
-        total_tps = Streaming.compute_tps(tokens[:completion], tracker.first_token, tracker.last_any_token)
-      else
-        total_tps = nil
+        Streaming.compute_tps(tokens[:completion], tracker.first_token, tracker.last_any_token)
       end
       # Same for TTFT: server-side (queue + prefill) over arrival TTFT.
       ttft = tokens[:server_ttft] || ttft

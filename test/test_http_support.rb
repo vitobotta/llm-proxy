@@ -220,6 +220,210 @@ class TestHTTPSupport < Minitest::Test
     refute body.key?("stream_options")
   end
 
+  def test_build_upstream_request_omits_stream_when_nil
+    provider_config = {
+      "provider" => "openai",
+      "base_url" => "https://api.openai.com/v1",
+      "api_key" => "key",
+      "model" => "text-embedding-3-small",
+      "headers" => nil
+    }
+    _uri, request = HTTPSupport.build_upstream_request(
+      provider_config, "embeddings", {"input" => "hello", "stream" => true}, "text-embedding-3-small", nil, stream: nil
+    )
+    body = JSON.parse(request.body)
+    refute body.key?("stream"), "embeddings bodies must not carry a stream field, even a client-supplied one"
+    refute body.key?("stream_options")
+  end
+
+  def test_fresh_http_verifies_tls_peer_certificates
+    http = HTTPSupport.fresh_http(URI.parse("https://example.com/v1"), timeouts: {open: 1, read: 1, write: 1})
+    assert http.use_ssl?
+    assert_equal OpenSSL::SSL::VERIFY_PEER, http.verify_mode
+  end
+
+  def test_pool_key_includes_scheme
+    refute_equal HTTPSupport.pool_key(URI.parse("http://example.com:8080")),
+      HTTPSupport.pool_key(URI.parse("https://example.com:8080"))
+  end
+
+  def test_handle_upstream_error_truncates_oversized_logged_body
+    logs = []
+    logger = Object.new
+    %i[info warn error debug].each { |m| logger.define_singleton_method(m) { |msg| logs << msg } }
+    app = Class.new do
+      include HTTPSupport
+
+      define_method(:settings) { Struct.new(:logger).new(logger) }
+    end.new
+    response = MockErrorResponse.new(code: 400, body: "x" * 10_000)
+
+    result = app.handle_upstream_error(response, "[test]")
+
+    assert_equal 400, result[:status]
+    warn_line = logs.find { |l| l.include?("Failed:") }
+    refute_nil warn_line
+    assert_operator warn_line.length, :<, HTTPSupport::LOG_ERROR_BODY_LIMIT + 200
+    assert_includes warn_line, "truncated"
+  end
+
+  def test_loggable_error_body_scrubs_invalid_utf8_and_bounds_bytes
+    raw = "\xFF\xFE".b * 5000
+    logged = HTTPSupport.loggable_error_body(raw)
+    assert logged.valid_encoding?
+    assert_includes logged, "truncated"
+    assert_operator logged.bytesize, :<, HTTPSupport::LOG_ERROR_BODY_LIMIT + 100
+    JSON.generate({m: logged}) # must not raise GeneratorError
+
+    small = "\xFF".b
+    scrubbed = HTTPSupport.loggable_error_body(small)
+    assert scrubbed.valid_encoding?
+    assert_equal "?", scrubbed
+  end
+
+  def test_handle_upstream_error_logs_utf8_safe_body
+    logs = []
+    logger = Object.new
+    %i[info warn error debug].each { |m| logger.define_singleton_method(m) { |msg| logs << msg } }
+    app = Class.new do
+      include HTTPSupport
+
+      define_method(:settings) { Struct.new(:logger).new(logger) }
+    end.new
+    response = MockErrorResponse.new(code: 400, body: "\xFF".b * 10_000)
+
+    result = app.handle_upstream_error(response, "[test]")
+
+    assert_equal "Upstream returned HTTP 400", result[:error]
+    warn_line = logs.find { |l| l.include?("Failed:") }
+    refute_nil warn_line
+    assert warn_line.valid_encoding?
+    assert_includes warn_line, "truncated"
+  end
+
+  def test_handle_upstream_error_quota_pause_survives_json_logger_cjk_body
+    logs = []
+    logger = Object.new
+    %i[info warn error debug].each do |m|
+      logger.define_singleton_method(m) { |msg| logs << {message: msg}.to_json }
+    end
+    app = Class.new do
+      include HTTPSupport
+
+      define_method(:settings) { Struct.new(:logger).new(logger) }
+    end.new
+    body = ('{"error":{"message":"' + "\u9650" * 3000 + '"}}').b
+    response = MockErrorResponse.new(code: 429, body: body, headers: {"Retry-After" => "120"})
+
+    err = assert_raises(HTTPSupport::QuotaExhaustedError) do
+      app.handle_upstream_error(response, "[test]")
+    end
+
+    assert_equal 429, err.status
+    assert_equal "rate_limited", err.reason
+    assert_operator logs.size, :>=, 1
+    logs.each { |line| JSON.parse(line) } # every log line must be valid JSON
+  end
+
+  def test_handle_upstream_error_quota_detection_uses_full_body
+    logger = NullLogger.new
+    app = Class.new do
+      include HTTPSupport
+
+      define_method(:settings) { Struct.new(:logger).new(logger) }
+    end.new
+    response = MockErrorResponse.new(code: 403, body: "x" * 5000 + " insufficient_quota")
+
+    err = assert_raises(HTTPSupport::QuotaExhaustedError) do
+      app.handle_upstream_error(response, "[test]")
+    end
+
+    assert_equal 403, err.status
+    assert_equal "quota_exhausted", err.reason
+  end
+
+  def test_handle_upstream_error_quota_reset_time_uses_full_body
+    app = MockApp.new
+    body = '{"error":{"message":"' + "x" * 5000 + '","retry_after_ms":90000}}'
+    response = MockErrorResponse.new(code: 429, body: body)
+
+    err = assert_raises(HTTPSupport::QuotaExhaustedError) do
+      app.handle_upstream_error(response, "[test]")
+    end
+
+    assert_in_delta Time.now.to_f + 90, err.reset_time, 5
+  end
+
+  def test_graceful_shutdown_trap_is_trap_safe
+    require "open3"
+    require "rbconfig"
+    script = <<~RUBY
+      require "logger"
+      require "./lib/http_support"
+      HTTPSupport.setup_graceful_shutdown!(Logger.new($stdout), {})
+      Process.kill("TERM", Process.pid)
+      Process.kill("TERM", Process.pid)
+      sleep 2
+    RUBY
+    stdout, stderr, status = Open3.capture3(
+      RbConfig.ruby, "-I.", "-e", script,
+      chdir: File.expand_path("..", __dir__)
+    )
+
+    assert_equal 0, status.exitstatus, "stderr: #{stderr}"
+    assert_equal 1, stdout.scan("Shutting down gracefully...").size, stdout
+    refute_match(/trap context|ThreadError/, stderr)
+  end
+
+  def test_graceful_shutdown_stops_watcher_before_saving_state
+    require "open3"
+    require "rbconfig"
+    script = <<~RUBY
+      require "logger"
+      require "./lib/http_support"
+      module ConfigWatcher
+        def self.stop!; puts "watcher stopped"; end
+      end
+      module StatePersistence
+        def self.save(logger:); puts "state saved"; end
+      end
+      $stdout.sync = true
+      HTTPSupport.setup_graceful_shutdown!(Logger.new($stdout), {})
+      Process.kill("TERM", Process.pid)
+      sleep 2
+    RUBY
+    stdout, stderr, status = Open3.capture3(
+      RbConfig.ruby, "-I.", "-e", script,
+      chdir: File.expand_path("..", __dir__)
+    )
+
+    assert_equal 0, status.exitstatus, "stderr: #{stderr}"
+    assert_equal 1, stdout.scan("watcher stopped").size, stdout
+    assert_equal 1, stdout.scan("state saved").size, stdout
+    assert_operator stdout.index("watcher stopped"), :<, stdout.index("state saved"), stdout
+  end
+
+  def test_at_exit_stops_config_watcher
+    require "open3"
+    require "rbconfig"
+    script = <<~RUBY
+      require "logger"
+      require "./lib/http_support"
+      module ConfigWatcher
+        def self.stop!; puts "watcher stopped"; end
+      end
+      $stdout.sync = true
+      HTTPSupport.setup_graceful_shutdown!(Logger.new($stdout), {})
+    RUBY
+    stdout, stderr, status = Open3.capture3(
+      RbConfig.ruby, "-I.", "-e", script,
+      chdir: File.expand_path("..", __dir__)
+    )
+
+    assert_equal 0, status.exitstatus, "stderr: #{stderr}"
+    assert_equal 1, stdout.scan("watcher stopped").size, stdout
+  end
+
   def test_build_upstream_request_merges_provider_headers
     provider_config = {
       "provider" => "openrouter",
@@ -437,7 +641,7 @@ class TestHTTPSupport < Minitest::Test
     uri = URI.parse("https://example.com")
     mock = MockHttp.new
     mock.started = true
-    key = "#{uri.host}:#{uri.port}"
+    key = HTTPSupport.pool_key(uri)
     old_time = Time.now.to_f - HTTPSupport::POOL_MAX_AGE - 10
     HTTPSupport::POOL_LOCK.synchronize do
       HTTPSupport::CONNECTION_POOL[key] = [
@@ -451,7 +655,7 @@ class TestHTTPSupport < Minitest::Test
     uri = URI.parse("https://example.com")
     mock = MockHttp.new
     mock.started = true
-    key = "#{uri.host}:#{uri.port}"
+    key = HTTPSupport.pool_key(uri)
     old_idle = Time.now.to_f - HTTPSupport::POOL_MAX_IDLE - 10
     HTTPSupport::POOL_LOCK.synchronize do
       HTTPSupport::CONNECTION_POOL[key] = [
@@ -468,7 +672,7 @@ class TestHTTPSupport < Minitest::Test
     mock = MockHttp.new
     mock.started = true
     HTTPSupport.checkin_http(uri, mock)
-    key = "#{uri.host}:#{uri.port}"
+    key = HTTPSupport.pool_key(uri)
     entries = HTTPSupport::POOL_LOCK.synchronize { HTTPSupport::CONNECTION_POOL[key] }
     assert_equal 1, entries.size
     assert_same mock, entries.first[:http]
@@ -477,14 +681,14 @@ class TestHTTPSupport < Minitest::Test
   def test_checkin_http_ignores_nil
     uri = URI.parse("https://example.com")
     HTTPSupport.checkin_http(uri, nil)
-    key = "#{uri.host}:#{uri.port}"
+    key = HTTPSupport.pool_key(uri)
     entries = HTTPSupport::POOL_LOCK.synchronize { HTTPSupport::CONNECTION_POOL[key] }
     assert_nil entries
   end
 
   def test_checkin_http_evicts_stale_before_adding
     uri = URI.parse("https://example.com")
-    key = "#{uri.host}:#{uri.port}"
+    key = HTTPSupport.pool_key(uri)
     stale = MockHttp.new
     stale.started = true
     old_time = Time.now.to_f - HTTPSupport::POOL_MAX_AGE - 10
@@ -527,8 +731,10 @@ class TestHTTPSupport < Minitest::Test
   def test_flush_pool_clears_all_entries
     uri_a = URI.parse("https://a.example.com")
     uri_b = URI.parse("https://b.example.com")
-    mock_a = MockHttp.new; mock_a.started = true
-    mock_b = MockHttp.new; mock_b.started = true
+    mock_a = MockHttp.new
+    mock_a.started = true
+    mock_b = MockHttp.new
+    mock_b.started = true
     HTTPSupport.checkin_http(uri_a, mock_a)
     HTTPSupport.checkin_http(uri_b, mock_b)
     HTTPSupport.flush_pool!

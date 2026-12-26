@@ -122,4 +122,160 @@ class TestRetryLogic < Minitest::Test
     refute result[:success]
     assert_match(/something broke/, result[:detail])
   end
+
+  def test_maybe_retry_honors_retry_after_within_deadline
+    app = MockApp.new(max_attempts: 3)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 100
+    assert app.maybe_retry(1, retry_after: 5, deadline: deadline)
+    assert_equal [5.0], app.slept
+  end
+
+  def test_maybe_retry_skips_retry_when_retry_after_exceeds_deadline
+    app = MockApp.new(max_attempts: 3)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+    refute app.maybe_retry(1, retry_after: 3600, deadline: deadline)
+    assert_empty app.slept, "must not sleep past the request deadline"
+  end
+
+  def test_maybe_retry_skips_backoff_when_deadline_already_passed
+    app = MockApp.new(max_attempts: 3)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) - 1
+    refute app.maybe_retry(1, deadline: deadline)
+    assert_empty app.slept
+  end
+
+  def test_try_with_retries_stops_when_retry_after_would_exceed_deadline
+    app = MockApp.new(max_attempts: 3)
+    error = HTTPSupport::RetryableError.new("rate limited", retry_after: 3600)
+    result = app.try_with_retries(log_prefix: "[test]", body_model: "m", deadline_remaining: 5) do
+      raise error
+    end
+
+    refute result[:success]
+    assert_empty app.slept, "request deadline must bound Retry-After sleeps"
+  end
+
+  def test_timeout_retry_skipped_by_deadline_logs_prefix_and_reports_one_attempt
+    captured = []
+    logger = Object.new
+    logger.define_singleton_method(:info) { |m| }
+    logger.define_singleton_method(:warn) { |m| captured << m }
+    logger.define_singleton_method(:error) { |m| captured << m }
+    logger.define_singleton_method(:debug) { |m| }
+    app = MockApp.new(max_attempts: 3, backoff_base: 60)
+    app.define_singleton_method(:settings) do
+      Struct.new(:max_attempts, :backoff_base, :logger).new(3, 60, logger)
+    end
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 1) do
+      raise Net::ReadTimeout
+    end
+
+    refute result[:success]
+    assert_match(/Timeout after 1 attempt\b/, result[:error])
+    assert(captured.any? { |m| m.start_with?("[t] Skipping retry:") && m.include?("remaining deadline") },
+      captured.inspect)
+    assert_empty app.slept
+  end
+
+  def test_retry_after_beyond_deadline_returns_provider_pause
+    app = MockApp.new(max_attempts: 3)
+    error = HTTPSupport::RetryableError.new("rate limited", retry_after: 3600)
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 5) do
+      raise error
+    end
+
+    refute result[:success]
+    assert_equal "retry_after", result[:quota_pause_reason]
+    assert_in_delta Time.now.to_f + 3600, result[:quota_pause_until], 10
+    assert_match(/Rate limited: retry after 3600s/, result[:error])
+    assert_empty app.slept, "must not sleep past the request deadline"
+  end
+
+  def test_retry_after_beyond_deadline_pauses_on_last_attempt
+    app = MockApp.new(max_attempts: 1)
+    error = HTTPSupport::RetryableError.new("x", retry_after: 3600)
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 5) do
+      raise error
+    end
+
+    refute result[:success]
+    assert_equal "retry_after", result[:quota_pause_reason]
+    assert_in_delta Time.now.to_f + 3600, result[:quota_pause_until], 10
+    assert_empty app.slept
+  end
+
+  def test_retry_after_pause_is_capped_to_max_retry_after
+    app = MockApp.new(max_attempts: 3)
+    error = HTTPSupport::RetryableError.new("x", retry_after: 10**9)
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 5) do
+      raise error
+    end
+
+    refute result[:success]
+    assert_equal "retry_after", result[:quota_pause_reason]
+    assert_in_delta Time.now.to_f + HTTPSupport::MAX_RETRY_AFTER, result[:quota_pause_until], 10
+  end
+
+  def test_retryable_error_without_retry_after_reports_one_attempt
+    app = MockApp.new(max_attempts: 3, backoff_base: 1)
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 0.001) do
+      raise HTTPSupport::RetryableError.new("x")
+    end
+
+    refute result[:success]
+    assert_match(/Failed after 1 attempt\b/, result[:error])
+    assert_empty app.slept
+  end
+
+  def test_ttft_timeout_branch_respects_deadline
+    app = MockApp.new(max_attempts: 3, backoff_base: 1)
+    calls = 0
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 0.001) do
+      calls += 1
+      raise HTTPSupport::TTFTTimeoutError, "no first token"
+    end
+
+    assert_equal 1, calls
+    assert_empty app.slept
+    assert_match(/TTFT timeout after 1 attempt/, result[:error])
+  end
+
+  def test_timeout_branch_respects_deadline
+    app = MockApp.new(max_attempts: 3, backoff_base: 1)
+    calls = 0
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 0.001) do
+      calls += 1
+      raise Net::ReadTimeout
+    end
+
+    assert_equal 1, calls
+    assert_empty app.slept
+    assert_match(/Timeout after 1 attempt/, result[:error])
+  end
+
+  def test_generic_error_branch_respects_deadline
+    app = MockApp.new(max_attempts: 3, backoff_base: 1)
+    calls = 0
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 0.001) do
+      calls += 1
+      raise "boom"
+    end
+
+    assert_equal 1, calls
+    assert_empty app.slept
+    assert_match(/Error after 1 attempt/, result[:error])
+  end
+
+  def test_eof_branch_respects_deadline_after_two_free_retries
+    app = MockApp.new(max_attempts: 3, backoff_base: 1)
+    calls = 0
+    result = app.try_with_retries(log_prefix: "[t]", body_model: "m", deadline_remaining: 0.001) do
+      calls += 1
+      raise EOFError
+    end
+
+    assert_equal 3, calls, "two EOF retries do not count against attempts"
+    assert_empty app.slept
+    assert_match(/Connection reset after 1 attempt/, result[:error])
+  end
 end

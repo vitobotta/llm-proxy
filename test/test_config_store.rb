@@ -296,4 +296,60 @@ class TestConfigStore < Minitest::Test
     assert_equal 15, ConfigStore.ttft_timeout_for("no-such-model")
     assert_equal 15, ConfigStore.ttft_timeout_for(nil)
   end
+
+  def test_reload_rebuilds_selector_when_provider_headers_change
+    old_sel = ConfigStore.selectors["test-model"]
+    cfg = MOCK_CONFIG.merge(
+      "providers" => MOCK_CONFIG["providers"].merge(
+        "prov_a" => {"base_url" => "https://a.example.com/v1", "api_key" => "key_a", "headers" => {"X-Test" => "1"}}
+      )
+    )
+
+    ConfigStore.load!(cfg, logger: NullLogger.new)
+
+    new_sel = ConfigStore.selectors["test-model"]
+    refute_same old_sel, new_sel, "selector must be rebuilt when provider headers change"
+    prov = new_sel.providers.find { |p| p["provider"] == "prov_a" }
+    assert_equal({"X-Test" => "1"}, prov["headers"])
+  end
+
+  def test_reload_keeps_selector_when_provider_list_is_unchanged
+    old_sel = ConfigStore.selectors["test-model"]
+    cfg = MOCK_CONFIG.merge("retries" => {"max_attempts" => 5, "backoff_base" => 1})
+
+    ConfigStore.load!(cfg, logger: NullLogger.new)
+
+    assert_same old_sel, ConfigStore.selectors["test-model"]
+  end
+
+  def test_loads_quota_pause_default_seconds_from_performance
+    cfg = MOCK_CONFIG.merge("performance" => {"probing_enabled" => false, "quota_pause_default_seconds" => 7})
+    ConfigStore.load!(cfg, logger: NullLogger.new)
+    assert_equal 7, ConfigStore.quota_pause_default_seconds
+  end
+
+  def test_loads_allowed_hosts_from_server_section
+    cfg = MOCK_CONFIG.merge("server" => {"allowed_hosts" => ["MyBox.Tailnet.ts.net"]})
+    ConfigStore.load!(cfg, logger: NullLogger.new)
+    assert_equal ["mybox.tailnet.ts.net"], ConfigStore.allowed_hosts
+  end
+
+  def test_boot_rejects_list_shaped_providers_with_validator_error
+    logger = Class.new(NullLogger) do
+      attr_reader :errors
+      def initialize
+        super
+        @errors = []
+      end
+
+      def error(msg)
+        @errors << msg
+      end
+    end.new
+    ConfigStore.instance_variable_set(:@data, {})
+    assert_raises(SystemExit) do
+      ConfigStore.load!(MOCK_CONFIG.merge("providers" => ["a"]), logger: logger)
+    end
+    assert(logger.errors.any? { |e| e.include?("'providers' must be a mapping") }, logger.errors.inspect)
+  end
 end

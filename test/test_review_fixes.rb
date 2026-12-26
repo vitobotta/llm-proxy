@@ -45,7 +45,8 @@ class ReviewFixesApp
     Struct.new(:logger, :max_attempts, :backoff_base, :max_rounds).new(logger, 2, 0, 3)
   end
 
-  def sleep(_); end
+  def sleep(_)
+  end
 end
 
 class ReviewFixesSelector
@@ -78,7 +79,8 @@ class ReviewFixesSelector
     @paused_names << name unless @paused_names.include?(name)
   end
 
-  def update_metrics(provider, ttft, tps, tokens: nil); end
+  def update_metrics(provider, ttft, tps, tokens: nil)
+  end
 
   def record_and_maybe_probe(_interval) = false
 end
@@ -335,7 +337,7 @@ class ReviewStreamTerminationTest < Minitest::Test
 
     refute_includes full, "response.failed", "delta + terminal event is a complete stream even without usage"
     refute_includes full, "response.not_found", "delta + terminal event is a complete stream even without usage"
-    assert_equal 1, full.scan(/data: \[DONE\]/).length
+    assert_equal 1, full.scan("data: [DONE]").length
   end
 
   def test_usageless_terminal_without_delta_still_injects
@@ -405,7 +407,8 @@ class ReviewHttpSupportFixesTest < Minitest::Test
       "content-length" => "42",
       "transfer-encoding" => "chunked",
       "connection" => "keep-alive",
-      "set-cookie" => "session=abc"
+      "set-cookie" => "session=abc",
+      "x-request-id" => "upstream-request-id"
     )
 
     headers = HTTPSupport.forwardable_response_headers(resp)
@@ -415,6 +418,7 @@ class ReviewHttpSupportFixesTest < Minitest::Test
     refute headers.key?("Transfer-Encoding")
     refute headers.key?("Connection")
     refute headers.key?("Set-Cookie"), "upstream cookies must not leak to the client"
+    refute headers.key?("X-Request-Id"), "the proxy's own X-Request-Id must not be overwritten by upstream"
   end
 
   class AgeMockHttp
@@ -433,7 +437,7 @@ class ReviewHttpSupportFixesTest < Minitest::Test
     HTTPSupport::POOL_LOCK.synchronize { HTTPSupport::CONNECTION_POOL.clear }
     HTTPSupport.checkin_http(uri, mock)
 
-    key = "#{uri.host}:#{uri.port}"
+    key = HTTPSupport.pool_key(uri)
     entry = HTTPSupport::POOL_LOCK.synchronize { HTTPSupport::CONNECTION_POOL[key].first }
     assert_in_delta old_created, entry[:created], 0.01,
       "check-in must keep the connection's true age (created must not be re-stamped)"
@@ -471,16 +475,28 @@ class ReviewConfigWatcherSigusr1Test < Minitest::Test
   end
 
   def teardown
-    ConfigWatcher.stop! rescue nil
+    begin
+      ConfigWatcher.stop!
+    rescue
+      nil
+    end
     sleep 0.05
-    Signal.trap("USR1", @old_trap || "DEFAULT") rescue nil
+    begin
+      Signal.trap("USR1", @old_trap || "DEFAULT")
+    rescue
+      nil
+    end
     ConfigStore.singleton_class.class_eval do
       if method_defined?(:__orig_reload_rf) || private_method_defined?(:__orig_reload_rf)
         alias_method :reload!, :__orig_reload_rf
         remove_method :__orig_reload_rf
       end
     end
-    FileUtils.remove_entry(@tmpdir) rescue nil
+    begin
+      FileUtils.remove_entry(@tmpdir)
+    rescue
+      nil
+    end
   end
 
   def test_sigusr1_triggers_reload_via_trap_safe_flag
@@ -493,13 +509,17 @@ class ReviewConfigWatcherSigusr1Test < Minitest::Test
 
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3
     while @reload_counter.size == before_count &&
-      Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
       sleep 0.05
     end
 
     assert_operator @reload_counter.size, :>, before_count,
       "SIGUSR1 must trigger a config reload"
   ensure
-    ConfigWatcher.stop! rescue nil
+    begin
+      ConfigWatcher.stop!
+    rescue
+      nil
+    end
   end
 end

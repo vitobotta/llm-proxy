@@ -62,7 +62,7 @@ Every incoming request follows this path:
 
 ### ⚡ Performance
 
-- **HTTP connection pool** — connections are pooled per (host, port) with 300s max-age and 60s max-idle eviction, eliminating TLS handshake overhead on subsequent requests
+- **HTTP connection pool** — connections are pooled per `scheme://host:port` with 300s max-age and 60s max-idle eviction, eliminating TLS handshake overhead on subsequent requests
 - **Boot-time pre-warm** — background connections opened to all providers at startup, so the first real request skips the TCP/TLS handshake
 - **Lock-free config reads** — config snapshot is swapped atomically; request-path accessors take no mutex
 - **Zero-overhead passthrough** — set `tracking.enabled: false` to skip all chunk parsing; raw bytes pass straight through with negligible CPU cost
@@ -74,6 +74,7 @@ Every incoming request follows this path:
 - **Periodic TPS logging** — rolling per-provider TPS summary every 5s (token-weighted aggregate, p50/p90)
 - **Prometheus `/metrics`** — request counts/durations, per-provider success/failure counters with a `reason` label, and a per-provider `upstream_ttft_seconds` histogram
 - **Structured JSON logs** — set `logging.format: json` to emit one JSON record per log line with `request_id` threaded through helper calls
+- **Request IDs** — responses produced by the request pipeline carry an `X-Request-Id` header; include it when reporting an issue
 - **Per-provider detail endpoint** — `GET /v1/health/detail` returns per-model provider stats including active provider, TTFT/TPS metrics, quota pause state, and circuit breaker status
 
 ### 🔧 Operations
@@ -81,7 +82,7 @@ Every incoming request follows this path:
 - **Config hot-reload** — edit `config.yaml` and the proxy picks up changes within seconds (polls every 2s); or send `kill -USR1 <pid>` for an instant reload
 - **Docker with live config** — mount `config/` from the host; edits apply without rebuild or restart
 - **Health check** — `GET /health` returns `{"status":"ok"}` for load balancers and monitors
-- **Incoming auth** — `auth.token` is required in production (the proxy refuses to boot without it) and optional in development
+- **Incoming auth** — `auth.token` is required in production (the proxy refuses to boot without it, or with a placeholder or shorter than 16-character token) and optional in development
 
 ## 🎯 Use Cases
 
@@ -99,16 +100,18 @@ Every incoming request follows this path:
 
 ```bash
 bundle install
-cp config/config.yaml.example config/config.yaml    # then edit with real keys
+cp config/config.yaml.example config/config.yaml    # then edit with real keys and a real auth token
 bundle exec puma -C puma.rb
 ```
 
 Exposes `http://localhost:4567`.
 
+The example config ships with a placeholder `auth.token` for local development; replace it with a real secret (`openssl rand -hex 32`). `puma.rb` defaults `RACK_ENV` to production, which refuses to start with a missing, placeholder, or shorter than 16-character `auth.token`; run `RACK_ENV=development bundle exec puma -C puma.rb` to boot with the placeholder (the compose default is development).
+
 ### Docker Compose
 
 ```bash
-cp config/config.yaml.example config/config.yaml     # then edit with real keys
+cp config/config.yaml.example config/config.yaml     # then edit with real keys and a real auth token
 docker compose up -d
 ```
 
@@ -123,9 +126,10 @@ docker compose up -d --build
 ## 📮 Usage
 
 ```bash
+# Replace <auth-token> with the auth.token value from config.yaml
 curl http://localhost:9234/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $AUTH_TOKEN" \
+  -H "Authorization: Bearer <auth-token>" \
   -d '{
     "model": "glm-5",
     "messages": [{"role": "user", "content": "Hello!"}]
@@ -220,7 +224,8 @@ Retry behaviour:
 6. EOF on stale connection gets 2 fast retries that do **not** count against attempts; then counts as a normal failure.
 7. Timeouts count as failures and trigger retry/backoff.
 8. Quota responses (429, 402, and 403 with quota body patterns) immediately pause the provider and fall through to the next one — no retry on the same provider. The provider is skipped until its stated reset time expires.
-9. 600s overall request deadline across all rounds.
+9. 600s overall request deadline across all rounds. Backoff sleeps — including an upstream `Retry-After` — are bounded by the deadline: a retry that would start after the deadline is skipped instead of holding the request open.
+10. Provider-side credential failures (401/403) are reported to the client as `502` with the failure summary, never as `401`/`403` — those would make the caller think its own proxy token was rejected. Streaming requests have already committed HTTP 200 SSE headers, so they receive the same failure summary as an in-band error event.
 
 </details>
 
@@ -274,11 +279,11 @@ performance:
   auto_switch: false          # auto-switch active provider when better one found (requires probing_enabled)
   probe_interval: 3           # run background probe every N requests
   probe_max_per_minute: 60    # cap probe launches across all models (sliding 60s window; omit/0 = unlimited)
-  sample_window: 300          # seconds to keep probe/metrics samples for scoring (default: 300 = 5 min)
+  sample_window: 180          # seconds to keep probe/metrics samples for scoring (default: 180 = 3 min)
   config_poll_interval: 2     # seconds between config.yaml change checks (set 0 to disable hot-reload)
 ```
 
-`ConfigValidator` rejects out-of-range values for `retries.max_attempts`, `retries.backoff_base`, `retries.max_rounds`, `performance.probe_interval`, `performance.probe_max_per_minute`, `performance.sample_window`, `metrics.tps_log.{interval,activity_window,eval_window,min_tokens}`, `limits.max_request_body`, `timeouts.{open,read,write,ttft}`, and per-model `ttft_timeout` at boot/reload, so a fat-fingered config can't silently DoS the proxy.
+`ConfigValidator` rejects out-of-range values for `retries.max_attempts`, `retries.backoff_base`, `retries.max_rounds`, `performance.probe_interval`, `performance.probe_max_per_minute`, `performance.quota_pause_default_seconds`, `performance.sample_window`, `metrics.tps_log.{interval,activity_window,eval_window,min_tokens}`, `limits.max_request_body`, `timeouts.{open,read,write,ttft}`, `server.allowed_hosts`, and per-model `ttft_timeout` at boot/reload, so a fat-fingered config can't silently DoS the proxy.
 
 </details>
 
@@ -291,7 +296,9 @@ auth:
   metrics_token: "scrape-only-token"   # Optional separate token gating only /metrics
 ```
 
-`auth.token` is required in production — the proxy refuses to start without it — and optional in development. `/health` is always public so load balancers can probe it. `/v1/health/detail` requires authentication and returns detailed per-provider stats. `/metrics` is public by default; set `auth.metrics_token` to require a separate bearer token for Prometheus scraping. Token comparison is constant-time.
+`auth.token` is required in production — the proxy refuses to start without it, or with a placeholder or shorter than 16-character token — and optional in development. With `auth.token` set, `/health` is public so load balancers can probe it; every other path requires a token (`/metrics` takes `auth.metrics_token` when one is set, otherwise `auth.token`). `/v1/health/detail` requires authentication and returns detailed per-provider stats. Token comparison is constant-time.
+
+In unauthenticated mode (`auth.token` unset), the host/origin guard applies to every path including `/health`: the proxy only accepts requests whose raw `Host` header is `localhost`, `*.localhost`, an IP literal, or listed under `server.allowed_hosts` (for Tailscale or custom DNS hostnames). A browser `Origin` hostname must match the raw `Host` hostname (or the request is rejected with 403; `null` origins are rejected). Non-browser clients with an allowed `Host` and no `Origin` are accepted. Under `RACK_ENV=production` with `auth.token` set, every path except `/health` requires a token, so this guard does not apply.
 
 </details>
 
@@ -372,14 +379,14 @@ services:
       - ./data:/app/data
     restart: unless-stopped
     environment:
-      - RACK_ENV=production
+      - RACK_ENV=${RACK_ENV:-development}
       - CONFIG_FILE=/app/config/config.yaml
 ```
 
 Editable fields:
 - `ports` — change left side to remap host port.
 - `volumes` — mount your `config/` and `data/` directories from host. The `data/` mount preserves provider scoring state (TTFT/TPS samples, active-provider selection) across container restarts.
-- `environment` — add any env vars from the table above (e.g. `PUMA_MAX_THREADS=32`).
+- `environment` — add any env vars from the table above (e.g. `PUMA_MAX_THREADS=32`). Set `RACK_ENV=production` for exposed deployments: the proxy then refuses to boot without an `auth.token`, or with a placeholder or shorter than 16-character token.
 
 The image runs as a non-root user (UID 1000). Bind-mounted host directories must be writable by UID 1000, or set `user: "${UID}:${GID}"` in a `docker-compose.override.yml` to match the host UID.
 

@@ -249,10 +249,22 @@ class ProbeProviderTest < Minitest::Test
         super()
         @messages = messages
       end
-      def info(m); @messages << [:info, m]; end
-      def error(m); @messages << [:error, m]; end
-      def warn(m); @messages << [:warn, m]; end
-      def debug(m); @messages << [:debug, m]; end
+
+      def info(m)
+        @messages << [:info, m]
+      end
+
+      def error(m)
+        @messages << [:error, m]
+      end
+
+      def warn(m)
+        @messages << [:warn, m]
+      end
+
+      def debug(m)
+        @messages << [:debug, m]
+      end
     end.new(@captured_logs)
     @provider_config = {"provider" => "test_prov", "model" => "m", "base_url" => "https://example.invalid/v1", "api_key" => "k"}
     @selector = TestProbeManager::FakeSelector.new([@provider_config])
@@ -312,6 +324,26 @@ class ProbeProviderTest < Minitest::Test
     end
   end
 
+  def test_probe_provider_truncates_huge_error_body_in_log
+    stub_streaming(error: "HTTP 500: " + "x" * 10_000) do
+      ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
+    end
+
+    warn_line = @captured_logs.filter_map { |lvl, msg| msg if lvl == :warn }.find { |m| m.include?("[probe]") }
+    refute_nil warn_line
+    assert_operator warn_line.length, :<, HTTPSupport::LOG_ERROR_BODY_LIMIT + 200
+    assert_includes warn_line, "truncated"
+  end
+
+  def test_probe_provider_quota_detection_uses_full_error_body
+    stub_streaming(error: "HTTP 403: " + "x" * 5000 + " insufficient_quota") do
+      ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
+    end
+
+    assert_equal 1, @selector.pauses.size
+    assert_equal "quota_exhausted", @selector.pauses.first[:reason]
+  end
+
   def test_probe_provider_quota_error_pauses_provider
     stub_streaming(error: "HTTP 429: insufficient_quota") do
       result = ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
@@ -365,7 +397,10 @@ class ProbeProviderTest < Minitest::Test
       alias_method :__orig_create_skip, :create_http
       alias_method :__orig_build_skip, :build_upstream_request
       define_method(:create_http) { |*_a, **_k| http_mock }
-      define_method(:build_upstream_request) { |*_a, **_k| built = true; [URI.parse("https://x"), Object.new] }
+      define_method(:build_upstream_request) { |*_a, **_k|
+        built = true
+        [URI.parse("https://x"), Object.new]
+      }
     end
 
     result = ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)

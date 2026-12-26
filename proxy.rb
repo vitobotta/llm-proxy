@@ -19,6 +19,7 @@ require_relative "lib/probe_manager"
 require_relative "lib/request_handler"
 require_relative "lib/metrics"
 require_relative "lib/tps_reporter"
+require_relative "lib/request_helpers"
 require_relative "provider_selector"
 require_relative "lib/routes/completions"
 require_relative "lib/routes/admin"
@@ -26,7 +27,12 @@ require_relative "lib/routes/admin"
 CONFIG_PATH = ENV.fetch("CONFIG_FILE", File.join(__dir__, "config", "config.yaml"))
 
 def self.load_raw_config!(path)
-  ConfigStore.load_yaml_file(path)
+  raw = ConfigStore.load_yaml_file(path)
+  unless raw.is_a?(Hash)
+    warn("[BOOT] Config file at #{path} is empty or not a YAML mapping.")
+    exit(78) # EX_CONFIG
+  end
+  raw
 rescue Errno::ENOENT
   warn("[BOOT] Config file not found at #{path}.")
   warn("[BOOT] Set CONFIG_FILE or copy config/config.yaml.example to #{path} and edit it.")
@@ -51,9 +57,13 @@ LOG_LEVELS = {
   "warn" => Logger::WARN,
   "error" => Logger::ERROR
 }.freeze
-BOOT_LOGGER.level = LOG_LEVELS.fetch(RAW_CONFIG.dig("logging", "level"), Logger::INFO)
+# Read logging settings defensively before validation runs: a scalar `logging:`
+# would otherwise raise NoMethodError/TypeError here instead of producing the
+# validator's "'logging' must be a mapping" error.
+LOGGING_CONFIG = RAW_CONFIG["logging"].is_a?(Hash) ? RAW_CONFIG["logging"] : {}
+BOOT_LOGGER.level = LOG_LEVELS.fetch(LOGGING_CONFIG["level"], Logger::INFO)
 
-BOOT_LOGGER.formatter = if RAW_CONFIG.dig("logging", "format") == "json"
+BOOT_LOGGER.formatter = if LOGGING_CONFIG["format"] == "json"
   # JSON formatter: caller can pass a String (becomes `message` field) or a
   # Hash (fields spread into the JSON record). Thread-local request_id is
   # included automatically when set by the before-hook.
@@ -83,15 +93,31 @@ class LLMProxy < Sinatra::Base
   helpers Streaming
   helpers HTTPSupport
   helpers RequestHandler
+  helpers RequestHelpers
 
   set :logger, BOOT_LOGGER
+
+  # Sinatra 4.1+ enables host authorization by default in development,
+  # permitting only localhost/.test/IPs. The proxy is meant to be reachable
+  # under any hostname (reverse proxies, Tailscale, custom DNS), so accept
+  # every Host header here — request auth is enforced by auth.token, and the
+  # unauthenticated mode host/origin guard lives in RequestHelpers.
+  set :host_authorization, {permitted_hosts: []}
 
   ConfigStore.load!(RAW_CONFIG, logger: BOOT_LOGGER)
   ConfigStore.register_app!(self)
 
-  if ENV.fetch("RACK_ENV", "development") == "production" && !ConfigStore.auth_token
-    BOOT_LOGGER.error("[BOOT] auth.token must be set in production. Refusing to start.")
-    exit(78)
+  if ENV.fetch("RACK_ENV", "development") == "production"
+    unless ConfigStore.auth_token
+      BOOT_LOGGER.error("[BOOT] auth.token must be set in production. Refusing to start.")
+      exit(78)
+    end
+    if ConfigValidator.placeholder_token?(ConfigStore.auth_token)
+      BOOT_LOGGER.error("[BOOT] auth.token is a placeholder or too short — generate a real secret with `openssl rand -hex 32`. Refusing to start in production.")
+      exit(78)
+    end
+  elsif !ConfigStore.auth_token
+    BOOT_LOGGER.warn("[BOOT] auth.token is not set — this proxy accepts unauthenticated requests. Set auth.token in config.yaml to protect it.")
   end
 
   begin
@@ -101,10 +127,7 @@ class LLMProxy < Sinatra::Base
   end
 
   before do
-    @request_id = SecureRandom.hex(8)
-    @request_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    @client_ip = request.ip
-    Thread.current[:request_id] = @request_id
+    begin_request!
     settings.logger.info("[#{@request_id}] #{request.request_method} #{request.path} from #{@client_ip}")
 
     if HTTPSupport.shutting_down?
@@ -113,53 +136,7 @@ class LLMProxy < Sinatra::Base
     HTTPSupport.in_flight_increment!
     @in_flight_counted = true
 
-    auth_token = ConfigStore.auth_token
-    if auth_token && requires_auth?(request.path)
-      auth_header = request.env["HTTP_AUTHORIZATION"].to_s
-      unless auth_header.start_with?("Bearer ")
-        halt json_error(status: 401, message: "Unauthorized — expected Bearer token", type: "authentication_error")
-      end
-      token = auth_header[7..]
-      unless token && !token.empty? && Rack::Utils.secure_compare(token, auth_token)
-        halt json_error(status: 401, message: "Unauthorized", type: "authentication_error")
-      end
-    end
-  end
-
-  def requires_auth?(path)
-    # /health is always public so load balancers can probe.
-    # /metrics is gated by its own metrics_token_required! — if no
-    # metrics_token is set, it falls through to the main auth.token.
-    return false if path == "/health"
-    return false if path == "/metrics" && ConfigStore.metrics_token
-    true
-  end
-
-  def metrics_token_required!
-    token = ConfigStore.metrics_token
-    if token
-      auth_header = request.env["HTTP_AUTHORIZATION"].to_s
-      unless auth_header.start_with?("Bearer ")
-        halt json_error(status: 401, message: "Unauthorized — expected Bearer token", type: "authentication_error")
-      end
-      provided = auth_header[7..]
-      unless provided && !provided.empty? && Rack::Utils.secure_compare(provided, token)
-        halt json_error(status: 401, message: "Unauthorized", type: "authentication_error")
-      end
-    else
-      # No separate metrics token — fall back to the main auth.token.
-      # If auth.token is also unset, the before hook already skipped auth.
-      auth_token = ConfigStore.auth_token
-      return unless auth_token
-      auth_header = request.env["HTTP_AUTHORIZATION"].to_s
-      unless auth_header.start_with?("Bearer ")
-        halt json_error(status: 401, message: "Unauthorized — expected Bearer token", type: "authentication_error")
-      end
-      provided = auth_header[7..]
-      unless provided && !provided.empty? && Rack::Utils.secure_compare(provided, auth_token)
-        halt json_error(status: 401, message: "Unauthorized", type: "authentication_error")
-      end
-    end
+    authorize_request!
   end
 
   # Finalises request accounting exactly once. Called from the `after`
@@ -185,48 +162,6 @@ class LLMProxy < Sinatra::Base
 
   after do
     finalize_request! unless @stream_deferred
-  end
-
-  def json_error(status:, message:, detail: nil, type: "proxy_error")
-    content_type :json
-    body = {error: {message: message, type: type}}
-    body[:error][:detail] = detail if detail
-    [status, body.to_json]
-  end
-
-  def parse_request(allowed_headers: ["Authorization", "OpenAI-Organization", "OpenAI-Beta"])
-    max_body_size = ConfigStore.max_body_size
-    cl = request.env["CONTENT_LENGTH"]&.to_i
-    if cl && cl > max_body_size
-      halt json_error(status: 413, message: "Request body too large (max #{max_body_size / 1024 / 1024}MB)", type: "request_too_large")
-    end
-
-    # Read the body in bounded chunks so a client can't OOM the proxy
-    # by streaming a huge body past the size check.
-    body_raw = +""
-    while (chunk = request.body.read(65536))
-      body_raw << chunk
-      if body_raw.bytesize > max_body_size
-        halt json_error(status: 413, message: "Request body too large (max #{max_body_size / 1024 / 1024}MB)", type: "request_too_large")
-      end
-    end
-    body = JSON.parse(body_raw)
-
-    model_name = body["model"]
-    halt json_error(status: 400, message: "Missing 'model' in request body", type: "invalid_request") unless model_name
-
-    model = ConfigStore.model(model_name)
-    halt json_error(status: 404, message: "Model '#{model_name}' not found in configuration", type: "model_not_found") unless model
-
-    incoming_headers = {}
-    allowed_headers.each do |h|
-      env_key = "HTTP_#{h.upcase.tr("-", "_")}"
-      incoming_headers[h] = request.env[env_key] if request.env[env_key]
-    end
-
-    {body: body, model: model, model_name: model_name, headers: incoming_headers}
-  rescue JSON::ParserError
-    halt json_error(status: 400, message: "Invalid JSON body", type: "invalid_request")
   end
 
   register Routes::Completions

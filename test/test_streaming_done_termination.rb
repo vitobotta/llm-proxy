@@ -29,7 +29,8 @@ class TerminationTestApp
     Struct.new(:logger, :max_attempts, :backoff_base, :max_rounds).new(logger, 2, 0, 3)
   end
 
-  def sleep(_); end
+  def sleep(_)
+  end
 end
 
 # --- Mock HTTP plumbing: fake Net::HTTP subclass that yields a canned
@@ -119,9 +120,13 @@ class TerminationTest < Minitest::Test
       raise EOFError, "end of file reached"
     end
 
-    def [](_key); nil; end
+    def [](_key)
+      nil
+    end
 
-    def body; ""; end
+    def body
+      ""
+    end
   end
 
   class SseResponse < Net::HTTPSuccess
@@ -134,9 +139,13 @@ class TerminationTest < Minitest::Test
       @chunks.each { |c| yield c }
     end
 
-    def [](_key); nil; end
+    def [](_key)
+      nil
+    end
 
-    def body; ""; end
+    def body
+      ""
+    end
   end
 
   def test_responses_truncated_done_injects_not_found_event_before_done
@@ -217,7 +226,7 @@ class TerminationTest < Minitest::Test
     refute_nil nf_idx
     refute_nil done_idx
     assert nf_idx < done_idx, "synthetic event must precede the CRLF [DONE]"
-    assert_equal 1, full.scan(/data: \[DONE\]/).length, "exactly one [DONE]"
+    assert_equal 1, full.scan("data: [DONE]").length, "exactly one [DONE]"
     assert_includes full, '"code":"upstream_stopped"'
   end
 

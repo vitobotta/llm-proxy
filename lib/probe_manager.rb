@@ -43,6 +43,7 @@ module ProbeManager
     probe_id = SecureRandom.uuid[0..7]
 
     Thread.new do
+      Thread.current.report_on_exception = false
       named_threads = selector.other_providers.filter_map do |provider_config|
         p_name = provider_config["provider"]
         if selector.quota_paused?(provider_config)
@@ -123,7 +124,13 @@ module ProbeManager
         error_body = error_str.sub(/\AHTTP \d{3}:\s*/, "")
 
         if status_code && HTTPSupport.quota_exhausted?(status_code, error_body)
-          reason = status_code == 402 ? "payment_required" : (status_code == 429 ? "rate_limited" : "quota_exhausted")
+          reason = if status_code == 402
+            "payment_required"
+          elsif status_code == 429
+            "rate_limited"
+          else
+            "quota_exhausted"
+          end
           default_secs = (defined?(ConfigStore) ? ConfigStore.quota_pause_default_seconds : nil) || HTTPSupport::DEFAULT_QUOTA_PAUSE_SECONDS
           reset_time = HTTPSupport.extract_reset_time_from_error(error_str, status_code, default_seconds: default_secs)
           # Pause the key that was just rate-limited. Only pause the whole
@@ -144,7 +151,9 @@ module ProbeManager
           end
         end
 
-        logger.warn("[probe] #{pname}: #{error_str}")
+        # Keep the full error_str for the quota checks above; only the logged
+        # line is truncated/scrubbed so a huge upstream page can't flood logs.
+        logger.warn("[probe] #{pname}: #{HTTPSupport.loggable_error_body(error_str)}")
         return {ttft: Float::INFINITY, tps: nil}
       end
 

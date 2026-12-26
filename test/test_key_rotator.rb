@@ -160,6 +160,7 @@ end
 class KeyRotationRetryTest < Minitest::Test
   class RotApp
     include HTTPSupport
+
     attr_reader :slept
 
     def initialize(max_attempts: 3, backoff_base: 1)

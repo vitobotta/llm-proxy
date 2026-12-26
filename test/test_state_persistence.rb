@@ -60,6 +60,8 @@ class TestStatePersistence < Minitest::Test
 
     state = {
       "active_provider" => "prov_b",
+      "config_primary" => "prov_a",
+      "config_auto_switch" => false,
       "samples" => {
         "prov_b" => [
           {"ttft" => 0.5, "tps" => 120.0, "ts" => Time.now.to_f - 10},
@@ -295,8 +297,16 @@ class TestStatePersistence < Minitest::Test
       models_map = {"test-model" => @model_config}
 
       ConfigStore.singleton_class.class_eval do
-        alias_method :__orig_sp_sel, :selectors rescue nil
-        alias_method :__orig_sp_mod, :models rescue nil
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
         define_method(:selectors) { selectors_map }
         define_method(:models) { models_map }
       end
@@ -338,8 +348,16 @@ class TestStatePersistence < Minitest::Test
       end.new
 
       ConfigStore.singleton_class.class_eval do
-        alias_method :__orig_sp_sel, :selectors rescue nil
-        alias_method :__orig_sp_mod, :models rescue nil
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
         define_method(:selectors) { selectors_map }
         define_method(:models) { models_map }
       end
@@ -367,8 +385,16 @@ class TestStatePersistence < Minitest::Test
     ENV["STATE_DIR"] = @tmpdir
     begin
       ConfigStore.singleton_class.class_eval do
-        alias_method :__orig_sp_sel, :selectors rescue nil
-        alias_method :__orig_sp_mod, :models rescue nil
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
         define_method(:selectors) { {} }
         define_method(:models) { {} }
       end
@@ -408,8 +434,16 @@ class TestStatePersistence < Minitest::Test
       models_map = {"test-model" => @model_config}
 
       ConfigStore.singleton_class.class_eval do
-        alias_method :__orig_sp_sel, :selectors rescue nil
-        alias_method :__orig_sp_mod, :models rescue nil
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
         define_method(:selectors) { selectors_map }
         define_method(:models) { models_map }
       end
@@ -440,7 +474,7 @@ class TestStatePersistence < Minitest::Test
       sel = selector
       write_state_file({"test-model" => sel})
 
-      sel.define_singleton_method(:restore_state!) { |_state| raise RuntimeError, "boom" }
+      sel.define_singleton_method(:restore_state!) { |_state| raise "boom" }
 
       captured = []
       warn_logger = Class.new do
@@ -454,8 +488,16 @@ class TestStatePersistence < Minitest::Test
       models_map = {"test-model" => @model_config}
 
       ConfigStore.singleton_class.class_eval do
-        alias_method :__orig_sp_sel, :selectors rescue nil
-        alias_method :__orig_sp_mod, :models rescue nil
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
         define_method(:selectors) { selectors_map }
         define_method(:models) { models_map }
       end
@@ -485,7 +527,11 @@ class TestStatePersistence < Minitest::Test
     selectors_map = {"test-model" => sel}
 
     ConfigStore.singleton_class.class_eval do
-      alias_method :__orig_sp_sel, :selectors rescue nil
+      begin
+        alias_method :__orig_sp_sel, :selectors
+      rescue
+        nil
+      end
       define_method(:selectors) { selectors_map }
     end
 
@@ -518,7 +564,11 @@ class TestStatePersistence < Minitest::Test
     selectors_map = {"test-model" => sel_a, "model-b" => sel_b}
 
     ConfigStore.singleton_class.class_eval do
-      alias_method :__orig_sp_sel, :selectors rescue nil
+      begin
+        alias_method :__orig_sp_sel, :selectors
+      rescue
+        nil
+      end
       define_method(:selectors) { selectors_map }
     end
 
@@ -538,7 +588,11 @@ class TestStatePersistence < Minitest::Test
 
   def test_build_state_with_empty_selectors
     ConfigStore.singleton_class.class_eval do
-      alias_method :__orig_sp_sel, :selectors rescue nil
+      begin
+        alias_method :__orig_sp_sel, :selectors
+      rescue
+        nil
+      end
       define_method(:selectors) { {} }
     end
 
@@ -552,6 +606,250 @@ class TestStatePersistence < Minitest::Test
         alias_method :selectors, :__orig_sp_sel
         remove_method :__orig_sp_sel
       end
+    end
+  end
+
+  def test_restore_prefers_saved_active_provider_over_config_primary
+    old_env = ENV["STATE_DIR"]
+    ENV["STATE_DIR"] = @tmpdir
+    begin
+      sel = ProviderSelector.new("test-model", @providers, model_config: @model_config)
+      state = {
+        "version" => StatePersistence::STATE_VERSION,
+        "models" => {
+          "test-model" => {
+            "active_provider" => "prov_b",
+            "config_primary" => "prov_a",
+            "config_auto_switch" => false,
+            "samples" => {},
+            "circuits" => {},
+            "quota_pauses" => {},
+            "request_count" => 3
+          }
+        }
+      }
+      File.write(File.join(@tmpdir, "provider_state.json"), JSON.generate(state))
+
+      selectors_map = {"test-model" => sel}
+      models_map = {"test-model" => @model_config}
+
+      ConfigStore.singleton_class.class_eval do
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
+        define_method(:selectors) { selectors_map }
+        define_method(:models) { models_map }
+      end
+
+      StatePersistence.restore!(logger: NullLogger.new)
+
+      assert_equal "prov_b", sel.active_provider_name,
+        "restored active_provider must win over the config's primary flag"
+      assert_equal 3, sel.instance_variable_get(:@request_count)
+    ensure
+      ConfigStore.singleton_class.class_eval do
+        if method_defined?(:__orig_sp_sel) || private_method_defined?(:__orig_sp_sel)
+          alias_method :selectors, :__orig_sp_sel
+          remove_method :__orig_sp_sel
+        end
+        if method_defined?(:__orig_sp_mod) || private_method_defined?(:__orig_sp_mod)
+          alias_method :models, :__orig_sp_mod
+          remove_method :__orig_sp_mod
+        end
+      end
+      ENV["STATE_DIR"] = old_env
+    end
+  end
+
+  def test_persist_active_index_records_written_primary_for_state
+    auto_config = {"name" => "test-model", "auto_switch" => true, "providers" => [
+      {"provider" => "prov_a", "model" => "m-a", "primary" => true},
+      {"provider" => "prov_b", "model" => "m-b"}
+    ]}
+    mock_path = File.join(@tmpdir, "config.yaml")
+    File.write(mock_path, YAML.dump({"models" => [auto_config]}))
+    old_method = ProviderSelector.method(:config_path)
+    begin
+      ProviderSelector.define_singleton_method(:config_path) { mock_path }
+      sel = ProviderSelector.new("test-model", @providers, model_config: auto_config)
+      sel.instance_variable_set(:@active_index, 1)
+      sel.persist_active_index(logger: NullLogger.new)
+
+      state = JSON.parse(JSON.generate(sel.to_state))
+      assert_equal "prov_b", state["config_primary"]
+      persisted = YAML.safe_load_file(mock_path)
+      assert_equal true, persisted["models"][0]["providers"][1]["primary"]
+
+      moved_config = {"name" => "test-model", "auto_switch" => true, "providers" => [
+        {"provider" => "prov_a", "model" => "m-a", "primary" => true},
+        {"provider" => "prov_b", "model" => "m-b"}
+      ]}
+      fresh = ProviderSelector.new("test-model", @providers, model_config: moved_config)
+      fresh.restore_state!(state)
+      assert_equal "prov_a", fresh.active_provider_name,
+        "operator edit back to primary a must win over the shutdown write"
+    ensure
+      ProviderSelector.define_singleton_method(:config_path, old_method)
+    end
+  end
+
+  def test_restore_skips_state_without_config_primary
+    config_b = {"name" => "test-model", "providers" => [
+      {"provider" => "prov_a", "model" => "m-a"},
+      {"provider" => "prov_b", "model" => "m-b", "primary" => true}
+    ]}
+    sel = ProviderSelector.new("test-model", @providers, model_config: config_b)
+    sel.restore_state!({"active_provider" => "prov_a", "samples" => {}, "circuits" => {}})
+    assert_equal "prov_b", sel.active_provider_name
+  end
+
+  def test_restore_applies_saved_selection_when_config_primary_matches
+    sel = ProviderSelector.new("test-model", @providers, model_config: @model_config)
+    sel.instance_variable_set(:@active_index, 1)
+    state = JSON.parse(JSON.generate(sel.to_state))
+    fresh = ProviderSelector.new("test-model", @providers, model_config: @model_config)
+    fresh.restore_state!(state)
+    assert_equal "prov_b", fresh.active_provider_name
+  end
+
+  def test_restore_skips_saved_selection_when_auto_switch_disabled
+    auto_config = {"name" => "test-model", "auto_switch" => true, "providers" => [
+      {"provider" => "prov_a", "model" => "m-a", "primary" => true},
+      {"provider" => "prov_b", "model" => "m-b"}
+    ]}
+    sel = ProviderSelector.new("test-model", @providers, model_config: auto_config)
+    sel.instance_variable_set(:@active_index, 1)
+    state = JSON.parse(JSON.generate(sel.to_state))
+    manual_config = {"name" => "test-model", "auto_switch" => false, "providers" => auto_config["providers"]}
+    fresh = ProviderSelector.new("test-model", @providers, model_config: manual_config)
+    fresh.restore_state!(state)
+    assert_equal "prov_a", fresh.active_provider_name
+  end
+
+  # Two proxy lifetimes through the real boot path. The first has auto_switch
+  # set only under performance and finds no state file, switches to prov_b and
+  # saves. The second loads second_config and restores.
+  def restart_after_global_auto_switch(second_config)
+    old_env = ENV["STATE_DIR"]
+    old_data = ConfigStore.instance_variable_get(:@data)
+    ENV["STATE_DIR"] = @tmpdir
+    first_config = MOCK_CONFIG.merge("performance" => {"probing_enabled" => true, "auto_switch" => true})
+    ConfigStore.instance_variable_set(:@data, {})
+    ConfigStore.load!(first_config, logger: NullLogger.new)
+    ConfigStore.selectors["test-model"].instance_variable_set(:@active_index, 1)
+    StatePersistence.save(logger: NullLogger.new)
+
+    ConfigStore.instance_variable_set(:@data, {})
+    ConfigStore.load!(second_config, logger: NullLogger.new)
+    StatePersistence.restore!(logger: NullLogger.new)
+    ConfigStore.selectors["test-model"].active_provider_name
+  ensure
+    ConfigStore.instance_variable_set(:@data, old_data)
+    ENV["STATE_DIR"] = old_env
+  end
+
+  def test_restore_recovers_switch_when_auto_switch_is_global
+    unchanged = MOCK_CONFIG.merge("performance" => {"probing_enabled" => true, "auto_switch" => true})
+    assert_equal "prov_b", restart_after_global_auto_switch(unchanged),
+      "an unchanged config must recover the saved selection when auto_switch comes from performance"
+  end
+
+  def test_restore_boots_primary_when_global_auto_switch_turned_off
+    disabled = MOCK_CONFIG.merge("performance" => {"probing_enabled" => true, "auto_switch" => false})
+    assert_equal "prov_a", restart_after_global_auto_switch(disabled),
+      "performance.auto_switch turned off while stopped must make the config primary win"
+  end
+
+  def test_failed_config_write_does_not_record_written_primary
+    auto_config = {"name" => "test-model", "auto_switch" => true, "providers" => @model_config["providers"]}
+    mock_path = File.join(@tmpdir, "config.yaml")
+    File.write(mock_path, YAML.dump({"models" => [{"name" => "another-model", "providers" => []}]}))
+    old_method = ProviderSelector.method(:config_path)
+    begin
+      ProviderSelector.define_singleton_method(:config_path) { mock_path }
+      sel = ProviderSelector.new("test-model", @providers, model_config: auto_config)
+      sel.instance_variable_set(:@active_index, 1)
+      assert_nil sel.persist_active_index(logger: NullLogger.new)
+      assert_equal "prov_a", JSON.parse(JSON.generate(sel.to_state))["config_primary"]
+    ensure
+      ProviderSelector.define_singleton_method(:config_path, old_method)
+    end
+  end
+
+  def test_realign_clears_written_primary
+    auto_config = {"name" => "test-model", "auto_switch" => true, "providers" => @model_config["providers"]}
+    mock_path = File.join(@tmpdir, "config.yaml")
+    File.write(mock_path, YAML.dump({"models" => [auto_config]}))
+    old_method = ProviderSelector.method(:config_path)
+    begin
+      ProviderSelector.define_singleton_method(:config_path) { mock_path }
+      sel = ProviderSelector.new("test-model", @providers, model_config: auto_config)
+      sel.instance_variable_set(:@active_index, 1)
+      assert sel.persist_active_index(logger: NullLogger.new)
+      assert_equal "prov_b", JSON.parse(JSON.generate(sel.to_state))["config_primary"]
+      sel.realign_active_index!(auto_config)
+      assert_equal "prov_a", JSON.parse(JSON.generate(sel.to_state))["config_primary"]
+    ensure
+      ProviderSelector.define_singleton_method(:config_path, old_method)
+    end
+  end
+
+  def test_restore_honours_primary_edit_made_while_stopped
+    old_env = ENV["STATE_DIR"]
+    ENV["STATE_DIR"] = @tmpdir
+    begin
+      sel_old = ProviderSelector.new("test-model", @providers, model_config: @model_config)
+      old_selectors = {"test-model" => sel_old}
+      ConfigStore.singleton_class.class_eval do
+        begin
+          alias_method :__orig_sp_sel, :selectors
+        rescue
+          nil
+        end
+        begin
+          alias_method :__orig_sp_mod, :models
+        rescue
+          nil
+        end
+        define_method(:selectors) { old_selectors }
+      end
+      StatePersistence.save(logger: NullLogger.new)
+
+      new_model_config = {"name" => "test-model", "providers" => [
+        {"provider" => "prov_a", "model" => "m-a"},
+        {"provider" => "prov_b", "model" => "m-b", "primary" => true}
+      ]}
+      sel_new = ProviderSelector.new("test-model", @providers, model_config: new_model_config)
+      new_selectors = {"test-model" => sel_new}
+      new_models = {"test-model" => new_model_config}
+      ConfigStore.singleton_class.class_eval do
+        define_method(:selectors) { new_selectors }
+        define_method(:models) { new_models }
+      end
+
+      StatePersistence.restore!(logger: NullLogger.new)
+
+      assert_equal "prov_b", sel_new.active_provider_name,
+        "an operator edit to primary made while stopped must win over saved state"
+    ensure
+      ConfigStore.singleton_class.class_eval do
+        if method_defined?(:__orig_sp_sel) || private_method_defined?(:__orig_sp_sel)
+          alias_method :selectors, :__orig_sp_sel
+          remove_method :__orig_sp_sel
+        end
+        if method_defined?(:__orig_sp_mod) || private_method_defined?(:__orig_sp_mod)
+          alias_method :models, :__orig_sp_mod
+          remove_method :__orig_sp_mod
+        end
+      end
+      ENV["STATE_DIR"] = old_env
     end
   end
 

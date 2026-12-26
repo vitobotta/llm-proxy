@@ -36,10 +36,10 @@ module Routes
               settings.logger.error("[#{@request_id}] Streaming error: #{e.class}: #{e.message}")
               settings.logger.debug(e.backtrace.join("\n")) if e.backtrace
               begin
-                if responses_api
-                  out << streaming_responses_error("Internal streaming error", detail: "request_id=#{@request_id}")
+                out << if responses_api
+                  streaming_responses_error("Internal streaming error", detail: "request_id=#{@request_id}")
                 else
-                  out << streaming_error("Internal streaming error", detail: "request_id=#{@request_id}")
+                  streaming_error("Internal streaming error", detail: "request_id=#{@request_id}")
                 end
                 out << "data: [DONE]\n\n"
               rescue
@@ -63,7 +63,7 @@ module Routes
         result = with_auto_select(
           model: req[:model], model_name: req[:model_name],
           path: "embeddings", body: req[:body], headers: req[:headers]
-        ) { |pc, p, b, pm, h, lp, dr| try_single_request(pc, p, b, pm, h, log_prefix: lp, deadline_remaining: dr) }
+        ) { |pc, p, b, pm, h, lp, dr| try_single_request(pc, p, b, pm, h, log_prefix: lp, deadline_remaining: dr, stream: nil) }
         handle_non_stream_result(result)
       end
     end
