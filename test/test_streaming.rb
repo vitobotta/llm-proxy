@@ -887,6 +887,78 @@ class TestStreaming < Minitest::Test
     assert cr.is_responses
     assert_equal({"output_tokens" => 3}, cr.usage, "null usage later in the chunk must not clobber a parsed hash")
   end
+
+  # --- metric accuracy regressions ---
+
+  def test_parse_chunk_ignores_empty_reasoning_fields
+    chunk = 'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"","thinking":"","reasoning":"","content":""}}]}' + "\n\n"
+    cr = Streaming.parse_chunk(chunk)
+    refute cr.has_thinking, "empty reasoning fields are not tokens and must not start TTFT"
+    refute cr.has_content
+  end
+
+  def test_parse_chunk_ignores_empty_tool_calls_array
+    chunk = 'data: {"choices":[{"delta":{"role":"assistant","content":"","tool_calls":[]}}]}' + "\n\n"
+    cr = Streaming.parse_chunk(chunk)
+    refute cr.has_tool_call, "an empty tool_calls array is not output"
+    refute cr.has_content, "an empty tool_calls array must not start TTFT"
+  end
+
+  def test_parse_chunk_detects_content_starting_with_closing_brace
+    chunk = 'data: {"choices":[{"delta":{"content":"}"}}]}' + "\n\n"
+    cr = Streaming.parse_chunk(chunk)
+    assert cr.has_content, "a code token like } is real output"
+  end
+
+  def test_compute_tps_integer_inputs_uses_float_division
+    assert_equal 27.5, Streaming.compute_tps(55, 0, 2)
+  end
+
+  def test_extract_token_counts_groq_integer_timing_uses_float_division
+    usage = {"completion_tokens" => 55, "completion_time" => 2}
+    result = Streaming.extract_token_counts(usage)
+    assert_equal 27.5, result[:server_tps]
+  end
+
+  def test_extract_token_counts_coerces_string_timing_fields
+    usage = {
+      "completion_tokens" => 100,
+      "completion_time" => "2.5",
+      "prompt_time" => "0.2",
+      "queue_time" => "0.05"
+    }
+    result = Streaming.extract_token_counts(usage)
+    assert_equal 40.0, result[:server_tps]
+    assert_equal 0.25, result[:server_ttft]
+  end
+
+  def test_extract_token_counts_fireworks_processing_time_fallback
+    usage = {"completion_tokens" => 100}
+    perf = {"server-processing-time" => 2.3, "server-time-to-first-token" => 0.3}
+    result = Streaming.extract_token_counts(usage, perf_metrics: perf)
+    assert_equal 50.0, result[:server_tps], "100 tokens / (2.3 - 0.3)s decode time"
+    assert_equal 0.3, result[:server_ttft]
+  end
+
+  def test_extract_token_counts_energy_integer_duration_uses_float_division
+    usage = {"completion_tokens" => 55}
+    result = Streaming.extract_token_counts(usage, server_duration: 2)
+    assert_equal 27.5, result[:server_tps]
+  end
+
+  def test_build_stream_result_hidden_reasoning_uses_observed_content_tps
+    handler = BuildStreamResultHarness.new(1000.0)
+    tracker = Streaming::TimerTracker.new
+    tracker.record_content(1000.1)
+    tracker.record_content(1000.5)
+
+    # 40 reasoning tokens were counted in usage but never streamed, so the
+    # content window must not be used to divide all 100 completion tokens.
+    usage = {"completion_tokens" => 100, "completion_tokens_details" => {"reasoning_tokens" => 40}}
+    result = handler.build_stream_result("[test-hidden]", tracker, usage)
+
+    assert_equal 150.0, result[:total_tps], "60 observed content tokens / 0.4s"
+  end
 end
 # --- Mock helpers ---
 

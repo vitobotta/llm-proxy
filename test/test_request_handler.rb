@@ -671,6 +671,12 @@ class RecordMetricsTest < Minitest::Test
     assert_equal 60.0, selector.metrics_updates.first[:tps]
   end
 
+  def test_record_metrics_weights_content_tps_fallback_by_content_tokens
+    selector = FakeSelector.new
+    HandlerTestApp.new.record_metrics(selector, "openai", {ttft: 0.3, content_tps: 60.0, completion_tokens: 100, content_tokens: 70})
+    assert_equal 70, selector.metrics_updates.first[:tokens]
+  end
+
   def test_record_metrics_suppresses_content_tps_for_short_generations
     selector = FakeSelector.new
     HandlerTestApp.new.record_metrics(selector, "openai", {ttft: 0.3, content_tps: 200.0, completion_tokens: 10})

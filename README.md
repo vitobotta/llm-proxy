@@ -313,7 +313,7 @@ In unauthenticated mode (`auth.token` unset), the host/origin guard applies to e
 | `RACK_ENV` | `production` | Rack environment |
 | `CONFIG_FILE` | `config/config.yaml` | Absolute path to the config file |
 | `STATE_DIR` | `data/` | Directory for persisted provider state |
-| `RESPONSES_ENABLE_THINKING_TRACKING` | unset | Track Responses API streams for metrics and enable the TTFT gate (`1` to enable) |
+| `RESPONSES_ENABLE_THINKING_TRACKING` | unset | Track Responses API reasoning deltas for metrics and enable the TTFT timeout gate (`1` to enable) |
 
 For high-concurrency I/O-bound workloads, raise `PUMA_MAX_THREADS` to `16–32` since most time is waiting on upstream providers.
 
@@ -345,12 +345,12 @@ Every streaming chat completion request logs token statistics:
 
 - **content** — output tokens (`delta.content` / `delta.text`)
 - **thinking** — reasoning tokens (`delta.reasoning_content` / `delta.thinking` / `delta.reasoning`)
-- **ttft** — time to first token
+- **ttft** — time to first token. Uses the provider's server-side value when reported (Groq's `queue_time + prompt_time`, Fireworks' `perf_metrics.server-time-to-first-token`); otherwise the measured time from request start to the first thinking or content token
 - **content_tps** — content tokens per second (measured from first content token to last content token)
 - **thinking_tps** — thinking tokens per second (measured from first thinking token to last thinking token)
-- **total_tps** — completion tokens per second. Uses server-side timing when reported by the provider (in priority order: `usage.tokens_per_second`, Groq's `usage.completion_time`, Fireworks' `perf_metrics.generation-duration`, or the vLLM `: energy` comment's `duration_seconds`); falls back to the arrival-window estimate (first token to last of any kind) when no server timing is available
+- **total_tps** — completion tokens per second. Uses server-side timing when reported by the provider (in priority order: Groq's `usage.completion_time`, `usage.tokens_per_second`, Fireworks' `perf_metrics.generation-duration` (or `server-processing-time` minus `server-time-to-first-token`), or the vLLM `: energy` comment's `duration_seconds`); falls back to the arrival-window estimate (first token to last of any kind) when no server timing is available
 
-Responses API streams are not token-tracked by default — only chat completions feed these stats. Set `RESPONSES_ENABLE_THINKING_TRACKING=1` to also track Responses streams; without it, reasoning-delta detection and the TTFT timeout gate stay off, so long reasoning-only Responses streams are not cut off by the first-token timeout.
+Responses API content deltas feed these stats, but reasoning deltas are not tracked by default. Set `RESPONSES_ENABLE_THINKING_TRACKING=1` to also track reasoning deltas and enable the TTFT timeout gate; without it, long reasoning-only Responses streams are not cut off by the first-token timeout.
 
 In addition to per-request stats, a periodic TPS summary is logged every 5 seconds for each provider with recent activity:
 
