@@ -26,7 +26,11 @@ module Streaming
   THINKING_PATTERNS = [
     /(?:^|[^a-zA-Z_])"reasoning_content"\s*:\s*"[^"]/,
     /(?:^|[^a-zA-Z_])"thinking"\s*:\s*"[^"]/,
-    /(?:^|[^a-zA-Z_])"reasoning"\s*:\s*"[^"]/
+    /(?:^|[^a-zA-Z_])"reasoning"\s*:\s*"[^"]/,
+    # Providers such as MiniMax on Tencent TokenHub stream reasoning inline
+    # inside content as <think>...</think> while still reporting
+    # reasoning_tokens. Some JSON encoders escape "<" as \u003c.
+    /(?:^|[^a-zA-Z_])"(?:content|text)"\s*:\s*"(?:\s|\\[nrt])*(?:<|\\u003c)think/i
   ].freeze
   CONTENT_PATTERNS = [
     /(?:^|[^a-zA-Z_])"content"\s*:\s*"[^"]/,
@@ -48,6 +52,7 @@ module Streaming
   # flush. Treat them as content/thinking deltas so a stream that only
   # emits them is not misdetected as empty.
   RESPONSES_DELTA_EVENT_TYPES = %w[response.output_text.done response.reasoning_text.done].freeze
+  RESPONSES_SUMMARY_EVENT_TYPES = %w[response.reasoning_summary_text.delta response.reasoning_summary_text.done].freeze
   # Containers whose `data:` payloads embed nested `content`/`text` fields
   # that the flat-line CONTENT_PATTERNS heuristics below would otherwise
   # misread as token output. When a chunk holds only containers (no real
@@ -56,6 +61,7 @@ module Streaming
   RESPONSES_CONTAINER_EVENT_TYPES = %w[
     response.created response.in_progress response.completed response.failed
     response.output_item.added response.output_item.done response.content_part.added
+    response.reasoning_summary_text.done response.reasoning_summary_part.done
   ].freeze
 
   ChunkResult = Struct.new(:usage, :has_thinking, :has_content, :has_tool_call, :perf_metrics, :server_duration, :is_responses, :has_responses_delta, :responses_evidence, :has_responses_terminal)
@@ -71,6 +77,14 @@ module Streaming
     if RESPONSES_RESPONSE_EVENT_TYPES.include?(type)
       result.has_responses_terminal = true
       return :terminal
+    end
+    # Reasoning summaries carry a "text" field that the flat-line content
+    # patterns would otherwise treat as answer output. They are thinking
+    # only when reasoning tracking is enabled; do not return :delta here
+    # because that would change the synthetic-termination logic.
+    if RESPONSES_SUMMARY_EVENT_TYPES.include?(type)
+      result.has_thinking = true if ENV["RESPONSES_ENABLE_THINKING_TRACKING"] == "1"
+      return
     end
     return unless RESPONSES_NOTIFY_EVENT_TYPES.include?(type) || RESPONSES_DELTA_EVENT_TYPES.include?(type)
     case type
@@ -137,8 +151,8 @@ module Streaming
         json_part = line.sub(ENERGY_PREFIX_RE, "").strip
         begin
           energy = JSON.parse(json_part)
-          duration = energy["duration_seconds"]
-          result.server_duration = duration if duration.is_a?(Numeric) && duration > 0
+          duration = coerce_number(energy["duration_seconds"])
+          result.server_duration = duration if duration && duration > 0
         rescue JSON::ParserError
           next
         end
@@ -287,7 +301,7 @@ module Streaming
 
     if perf && server_tps.nil? && completion && completion > 0
       gen_dur = coerce_number(perf["generation-duration"])
-      unless gen_dur && gen_dur > 0
+      if !(gen_dur && gen_dur > 0) && completion >= MIN_ARRIVAL_TPS_TOKENS
         proc_time = coerce_number(perf["server-processing-time"])
         gen_dur = proc_time - fw_ttft if proc_time && fw_ttft && proc_time > fw_ttft
       end
@@ -431,13 +445,10 @@ module Streaming
       total_tps = if tokens[:server_tps]
         tokens[:server_tps]
       elsif tokens[:completion] && tokens[:completion] >= MIN_ARRIVAL_TPS_TOKENS
-        if tokens[:thinking].to_i > 0 && tracker.first_thinking.nil?
-          # The provider counted reasoning tokens but did not stream them
-          # (hidden reasoning, or Responses mode without thinking tracking).
-          # Dividing all completion tokens by the content-only window would
-          # inflate TPS; measure the content we actually observed instead.
-          content_tps
-        else
+        # Reasoning tokens that were counted but never streamed leave no
+        # total rate to measure: total_tps stays nil and record_metrics
+        # scores content_tps instead.
+        unless tokens[:thinking].to_i > 0 && tracker.first_thinking.nil?
           Streaming.compute_tps(tokens[:completion], tracker.first_token, tracker.last_any_token)
         end
       end
