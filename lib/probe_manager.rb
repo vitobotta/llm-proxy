@@ -75,7 +75,11 @@ module ProbeManager
       results = named_threads.map { |_p_name, provider_config, t| [provider_config, t.value[1]] }
 
       results.each do |provider_config, m|
-        selector.update_metrics(provider_config, m[:ttft], m[:tps])
+        if m[:tokens] && m[:tokens] > 0
+          selector.update_metrics(provider_config, m[:ttft], m[:tps], tokens: m[:tokens])
+        else
+          selector.update_metrics(provider_config, m[:ttft], m[:tps])
+        end
         tps_str = m[:tps] ? m[:tps].to_s : "N/A"
         logger.info("[probe:#{probe_id}] #{model_name}/#{provider_config["provider"]}: ttft=#{m[:ttft]}s tps=#{tps_str}")
       end
@@ -110,11 +114,13 @@ module ProbeManager
     http = nil
     pooled = false
     begin
+      # Start the clock before creating/connecting so probe TTFT includes
+      # connection setup, matching try_stream's per-attempt TTFT.
+      request_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       http = HTTPSupport.create_http(uri, timeouts: timeouts)
       http.start unless http.started?
       pooled = true
 
-      request_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       result = Streaming.stream_response(http, request, request_start)
 
       if result[:error]
@@ -185,7 +191,7 @@ module ProbeManager
         logger.debug("[probe] #{pname}: TPS=nil diag: #{diag.join(", ")}")
       end
 
-      {ttft: ttft, tps: tps}
+      {ttft: ttft, tps: tps, tokens: completion_tokens}
     rescue => e
       pooled = false
       logger.debug("[probe] #{pname}: #{e.message}")

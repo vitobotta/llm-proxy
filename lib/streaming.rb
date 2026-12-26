@@ -24,15 +24,18 @@ module Streaming
   end
 
   THINKING_PATTERNS = [
-    /(?:^|[^a-zA-Z_])"reasoning_content"\s*:\s*"/,
-    /(?:^|[^a-zA-Z_])"thinking"\s*:\s*"/,
-    /(?:^|[^a-zA-Z_])"reasoning"\s*:\s*"/
+    /(?:^|[^a-zA-Z_])"reasoning_content"\s*:\s*"[^"]/,
+    /(?:^|[^a-zA-Z_])"thinking"\s*:\s*"[^"]/,
+    /(?:^|[^a-zA-Z_])"reasoning"\s*:\s*"[^"]/
   ].freeze
   CONTENT_PATTERNS = [
-    /(?:^|[^a-zA-Z_])"content"\s*:\s*"[^"}]/,
-    /(?:^|[^a-zA-Z_])"text"\s*:\s*"[^"}]/
+    /(?:^|[^a-zA-Z_])"content"\s*:\s*"[^"]/,
+    /(?:^|[^a-zA-Z_])"text"\s*:\s*"[^"]/
   ].freeze
-  TOOL_CALL_PATTERN = /(?:^|[^a-zA-Z_])"tool_calls"\s*:\s*\[/
+  # Require at least one tool-call object inside the array: providers often
+  # include an empty `"tool_calls":[]` in role/finish deltas, which must not
+  # be mistaken for output tokens (it would otherwise set TTFT early).
+  TOOL_CALL_PATTERN = /(?:^|[^a-zA-Z_])"tool_calls"\s*:\s*\[\s*\{/
   USAGE_STRING = '"usage"'
   RESPONSES_PREFIX_STRING = '"response.'
   RESPONSES_EVENT_LINE_STRING = "event: response."
@@ -241,52 +244,63 @@ module Streaming
     content = clamped ? 0 : raw_content
 
     # Server-side timing — matches provider dashboards when available.
+    # Timing fields are coerced like token counts (some providers send them
+    # as strings) and divisions always use floats: integer completion counts
+    # divided by an integer second value would otherwise truncate
+    # (e.g. 55 tokens / 2s => 27 instead of 27.5, 1 / 2 => 0).
     server_tps = nil
     server_ttft = nil
 
     # Groq: usage["completion_time"] (decode-only seconds) + prompt_time/queue_time.
     if completion && completion > 0
-      groq_completion_time = usage_data["completion_time"]
-      if groq_completion_time.is_a?(Numeric) && groq_completion_time > 0
-        server_tps = (completion / groq_completion_time).round(1)
+      groq_completion_time = coerce_number(usage_data["completion_time"])
+      if groq_completion_time && groq_completion_time > 0
+        server_tps = (completion.to_f / groq_completion_time).round(1)
       end
     end
 
-    groq_prompt_time = usage_data["prompt_time"]
-    groq_queue_time = usage_data["queue_time"]
-    if groq_prompt_time.is_a?(Numeric) && groq_queue_time.is_a?(Numeric)
-      server_ttft = (groq_prompt_time + groq_queue_time).round(3)
+    groq_prompt_time = coerce_number(usage_data["prompt_time"])
+    groq_queue_time = coerce_number(usage_data["queue_time"])
+    if groq_prompt_time && groq_queue_time
+      server_ttft = (groq_prompt_time.to_f + groq_queue_time).round(3)
     end
 
     # Generic: usage["tokens_per_second"] — decode-only rate reported by
     # DeepSeek, Kimi (Moonshot), and other vLLM-based/OpenAI-compatible providers.
     # This is the closest to what provider dashboards display.
     if server_tps.nil?
-      tps_field = usage_data["tokens_per_second"]
-      if tps_field.is_a?(Numeric) && tps_field > 0
-        server_tps = tps_field.round(1)
+      tps_field = coerce_number(usage_data["tokens_per_second"])
+      if tps_field && tps_field > 0
+        server_tps = tps_field.to_f.round(1)
       end
     end
 
     # Fireworks: perf_metrics["generation-duration"] + server-time-to-first-token.
-    if perf_metrics && server_tps.nil?
-      gen_dur = perf_metrics["generation-duration"]
-      if completion && completion > 0 && gen_dur.is_a?(Numeric) && gen_dur > 0
-        server_tps = (completion / gen_dur).round(1)
-      end
+    # Standard (non-dedicated) deployments only report server-processing-time
+    # (total request time), so derive generation time from it by subtracting
+    # the server TTFT when generation-duration is absent.
+    perf = perf_metrics.is_a?(Hash) ? perf_metrics : nil
+    fw_ttft = perf && coerce_number(perf["server-time-to-first-token"])
+    if server_ttft.nil? && fw_ttft && fw_ttft > 0
+      server_ttft = fw_ttft.to_f.round(3)
     end
 
-    if perf_metrics && server_ttft.nil?
-      fw_ttft = perf_metrics["server-time-to-first-token"]
-      server_ttft = fw_ttft.to_f.round(3) if fw_ttft.is_a?(Numeric) && fw_ttft > 0
+    if perf && server_tps.nil? && completion && completion > 0
+      gen_dur = coerce_number(perf["generation-duration"])
+      unless gen_dur && gen_dur > 0
+        proc_time = coerce_number(perf["server-processing-time"])
+        gen_dur = proc_time - fw_ttft if proc_time && fw_ttft && proc_time > fw_ttft
+      end
+      server_tps = (completion.to_f / gen_dur).round(1) if gen_dur && gen_dur > 0
     end
 
     # vLLM energy comment: server_duration is the total request time
     # (prefill + decode). Dividing completion_tokens by it gives a
     # total-time TPS — lower than decode-only but far more accurate than
     # the arrival-window estimate for short generations.
-    if server_tps.nil? && server_duration && completion && completion > 0
-      server_tps = (completion / server_duration).round(1)
+    if server_tps.nil? && completion && completion > 0
+      sd = coerce_number(server_duration)
+      server_tps = (completion.to_f / sd).round(1) if sd && sd > 0
     end
 
     {completion: completion, thinking: thinking, content: content, content_clamped: clamped,
@@ -296,7 +310,7 @@ module Streaming
   def self.compute_tps(token_count, first_time, last_time)
     return nil unless token_count && token_count > 0 && first_time && last_time
     elapsed = last_time - first_time
-    (elapsed > 0) ? (token_count / elapsed).round(1) : nil
+    (elapsed > 0) ? (token_count.to_f / elapsed).round(1) : nil
   end
 
   # Walks response.read_body, parsing each chunk and updating `tracker`
@@ -417,7 +431,15 @@ module Streaming
       total_tps = if tokens[:server_tps]
         tokens[:server_tps]
       elsif tokens[:completion] && tokens[:completion] >= MIN_ARRIVAL_TPS_TOKENS
-        Streaming.compute_tps(tokens[:completion], tracker.first_token, tracker.last_any_token)
+        if tokens[:thinking].to_i > 0 && tracker.first_thinking.nil?
+          # The provider counted reasoning tokens but did not stream them
+          # (hidden reasoning, or Responses mode without thinking tracking).
+          # Dividing all completion tokens by the content-only window would
+          # inflate TPS; measure the content we actually observed instead.
+          content_tps
+        else
+          Streaming.compute_tps(tokens[:completion], tracker.first_token, tracker.last_any_token)
+        end
       end
       # Same for TTFT: server-side (queue + prefill) over arrival TTFT.
       ttft = tokens[:server_ttft] || ttft
