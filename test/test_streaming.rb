@@ -1111,6 +1111,34 @@ class TestStreaming < Minitest::Test
     assert_equal 100.0, result[:total_tps]
   end
 
+  def test_build_stream_result_energy_short_reply_uses_total_duration
+    handler = BuildStreamResultHarness.new(1000.0)
+    tracker = Streaming::TimerTracker.new
+    tracker.record_content(1000.2)
+    tracker.record_content(1000.35)
+
+    # Two network writes: the observed span misses decode time. With an
+    # arrival TTFT, the energy branch uses the total duration instead.
+    usage = {"completion_tokens" => 30}
+    result = handler.build_stream_result("[test-energy-short]", tracker, usage, server_duration: 0.4)
+
+    assert_equal 75.0, result[:total_tps]
+  end
+
+  def test_build_stream_result_energy_streamed_reasoning_uses_decode_window
+    handler = BuildStreamResultHarness.new(1000.0)
+    tracker = Streaming::TimerTracker.new
+    tracker.record_thinking(1001.0)
+    tracker.record_content(1002.0)
+    tracker.record_content(1003.0)
+
+    usage = {"completion_tokens" => 201, "completion_tokens_details" => {"reasoning_tokens" => 100}}
+    result = handler.build_stream_result("[test-energy-streamed-reasoning]", tracker, usage, server_duration: 3.0)
+
+    # Streamed thinking means arrival TTFT is the start of generation.
+    assert_equal 100.0, result[:total_tps]
+  end
+
   def test_extract_token_counts_energy_prefers_server_ttft_over_arrival_ttft
     usage = {"completion_tokens" => 101, "prompt_time" => 0.5, "queue_time" => 0.0}
     result = Streaming.extract_token_counts(usage, server_duration: 2.5, ttft: 1.5)

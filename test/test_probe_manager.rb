@@ -317,6 +317,15 @@ class ProbeProviderTest < Minitest::Test
     end
   end
 
+  def test_probe_provider_energy_streamed_reasoning_uses_decode_window
+    now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    usage = {"completion_tokens" => 201, "completion_tokens_details" => {"reasoning_tokens" => 100}}
+    stub_streaming(first_thinking_time: now + 1.0, first_token_time: now + 1.0, first_content_time: now + 2.0, last_content_time: now + 3.0, last_any_token_time: now + 3.0, usage_data: usage, server_duration: 3.0) do
+      result = ProbeManager.probe_provider(@provider_config, "/chat/completions", {}, "m", {}, timeouts: {open: 1, read: 1, write: 1}, logger: @logger, selector: @selector)
+      assert_in_delta 100.0, result[:tps], 0.1
+    end
+  end
+
   def test_probe_provider_hidden_reasoning_leaves_groq_timing_alone
     now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     usage = {"completion_tokens" => 100, "completion_tokens_details" => {"reasoning_tokens" => 40}, "completion_time" => 2.0}

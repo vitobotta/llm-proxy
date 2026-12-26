@@ -340,16 +340,18 @@ module Streaming
     end
 
     # vLLM energy comment: server_duration is the total request time
-    # (prefill + decode). When reasoning is hidden and only reported in usage,
-    # the total duration covers all completion tokens, so completion / sd is a
-    # safe throughput floor. Otherwise derive a decode window: subtract a
-    # server-reported TTFT directly, and for an arrival TTFT never shrink the
-    # window below the token span actually observed (the arrival clock also
-    # includes connection setup and round-trip time).
+    # (prefill + decode). With an arrival TTFT, short replies can arrive in a
+    # few network writes, so their observed span misses decode time; hidden
+    # reasoning that is only counted in usage has the same problem. Both use
+    # completion / sd, which covers every completion token and can only come
+    # out low. Otherwise derive a decode window: subtract a server-reported
+    # TTFT directly, and for an arrival TTFT never shrink the window below the
+    # token span actually observed (the arrival clock also includes connection
+    # setup and round-trip time).
     if server_tps.nil? && completion && completion > 1
       sd = coerce_number(server_duration)
       if sd && sd > 0
-        if server_ttft.nil? && thinking.to_i > 0 && !thinking_streamed
+        if server_ttft.nil? && (completion < MIN_ARRIVAL_TPS_TOKENS || (thinking.to_i > 0 && !thinking_streamed))
           if trusted_server_window?(completion, sd)
             server_tps = (completion.to_f / sd).round(1)
             server_tps_source = :energy
