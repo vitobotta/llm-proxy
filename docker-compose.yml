@@ -15,3 +15,7 @@ services:
       # without a configured auth.token.
       - RACK_ENV=${RACK_ENV:-development}
       - CONFIG_FILE=/app/config/config.yaml
+      # I/O-bound workload: each in-flight request holds one Puma thread.
+      # 64 covers ~30-40 concurrent streaming requests with burst headroom.
+      - PUMA_MIN_THREADS=${PUMA_MIN_THREADS:-8}
+      - PUMA_MAX_THREADS=${PUMA_MAX_THREADS:-64}

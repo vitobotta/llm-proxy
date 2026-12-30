@@ -315,7 +315,7 @@ In unauthenticated mode (`auth.token` unset), the host/origin guard applies to e
 | `STATE_DIR` | `data/` | Directory for persisted provider state |
 | `RESPONSES_ENABLE_THINKING_TRACKING` | unset | Track Responses API reasoning deltas for metrics and enable the TTFT timeout gate (`1` to enable) |
 
-For high-concurrency I/O-bound workloads, raise `PUMA_MAX_THREADS` to `16–32` since most time is waiting on upstream providers.
+Each in-flight request holds one Puma thread for the duration of the upstream call, so size `PUMA_MAX_THREADS` above the expected concurrent request count: `64` comfortably covers 30-40 concurrent streaming requests with burst headroom. Keep a single worker (`workers 0`); provider state, circuit breakers, quota pauses and metrics are per-process.
 
 ## 🔌 Endpoints
 
@@ -381,12 +381,14 @@ services:
     environment:
       - RACK_ENV=${RACK_ENV:-development}
       - CONFIG_FILE=/app/config/config.yaml
+      - PUMA_MIN_THREADS=${PUMA_MIN_THREADS:-8}
+      - PUMA_MAX_THREADS=${PUMA_MAX_THREADS:-64}
 ```
 
 Editable fields:
 - `ports` — change left side to remap host port.
 - `volumes` — mount your `config/` and `data/` directories from host. The `data/` mount preserves provider scoring state (TTFT/TPS samples, active-provider selection) across container restarts.
-- `environment` — add any env vars from the table above (e.g. `PUMA_MAX_THREADS=32`). Set `RACK_ENV=production` for exposed deployments: the proxy then refuses to boot without an `auth.token`, or with a placeholder or shorter than 16-character token.
+- `environment` — add any env vars from the table above (the compose file already sets `PUMA_MAX_THREADS=64`). Set `RACK_ENV=production` for exposed deployments: the proxy then refuses to boot without an `auth.token`, or with a placeholder or shorter than 16-character token.
 
 The image runs as a non-root user (UID 1000). Bind-mounted host directories must be writable by UID 1000, or set `user: "${UID}:${GID}"` in a `docker-compose.override.yml` to match the host UID.
 
